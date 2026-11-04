@@ -1269,3 +1269,40 @@ let area!: ContentAreaElement;
 
 	test.run();
 }
+
+{
+	const test = suite("ContentAreaElement edit hints");
+	test.before(() => {
+		if (!window.customElements.get("content-area")) {
+			window.customElements.define("content-area", ContentAreaElement);
+		}
+	});
+
+	test.before.each(() => {
+		document.body.innerHTML =
+			'<content-area contenteditable="true"><div>aaa</div></content-area>';
+		area = document.body.firstChild as ContentAreaElement;
+	});
+
+	for (const type of ["keydown", "beforeinput"]) {
+		test(`${type} reads a caret moved without setSelectionRange`, () => {
+			const text = area.firstChild!.firstChild as Text;
+			area.focus();
+			document.getSelection()!.collapse(text, 3);
+			text.parentNode!.dispatchEvent(new Event(type, {bubbles: true}));
+			let inserted: number | undefined;
+			area.addEventListener("contentchange", (ev) => {
+				const op = (ev as any).detail.edit
+					.operations()
+					.find((op: any) => op.type === "insert");
+				inserted = op?.start;
+			});
+			text.insertData(3, "a");
+			document.getSelection()!.collapse(text, 4);
+			area.source(null);
+			Assert.is(inserted, 3);
+		});
+	}
+
+	test.run();
+}

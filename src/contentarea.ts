@@ -45,6 +45,7 @@ export class ContentAreaElement extends HTMLElement {
 		const recordPendingMutations = () => {
 			if (this.isConnected) {
 				validate(this);
+				this[_selectionRange] = getSelectionRange(this);
 			}
 		};
 		this.addEventListener("keydown", recordPendingMutations, true);
