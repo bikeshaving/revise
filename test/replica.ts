@@ -1,0 +1,510 @@
+import {suite} from "uvu";
+import * as Assert from "uvu/assert";
+import {Edit, Subseq as S, consolidate, factor} from "../src/edit";
+import {Replica} from "../src/replica";
+import type {ReplicaId, ReplicaMessage} from "../src/replica";
+
+const test = suite("Replica");
+
+// --- deterministic randomness ---
+
+let seed = 1;
+const rnd = () =>
+	(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
+const ri = (n: number) => Math.floor(rnd() * n);
+
+// --- the reference replay ---
+//
+// The document for a set of edits, computed from scratch as a function of the
+// set and nothing else. It shares the rules of Replica (where an insertion
+// goes among characters its author could not see) but none of its machinery:
+// there is no log order to maintain, no rewinding and no windowing. Each edit
+// is lifted onto the union string of exactly the edits its author had seen,
+// and then carried over the others one at a time.
+
+interface Op {
+	id: string;
+	seen: Set<string>;
+	edit: Edit;
+}
+
+interface Union {
+	text: string;
+	hidden: S.Subseq;
+}
+
+interface Lifted {
+	ins: S.Subseq;
+	inserted: string;
+	del: S.Subseq;
+	deleted: string;
+}
+
+const refId = (id: ReplicaId) => String(id[0]).padStart(6, "0") + "." + id[1];
+
+function pick(text: string, subseq: S.Subseq, included: boolean): string {
+	let result = "";
+	let i = 0;
+	for (const [length, isIncluded] of S.align(subseq, subseq)) {
+		if (isIncluded === included) result += text.slice(i, i + length);
+		i += length;
+	}
+	return result;
+}
+
+function createReference(base: string, ops: Map<string, Op>) {
+	const key = (set: Set<string>) => Array.from(set).sort().join(",");
+	const unions = new Map<string, Union>();
+	const forms = new Map<string, Lifted>();
+	const problems: Array<string> = [];
+
+	const apply = (f: Lifted, union: Union): Union => ({
+		text: consolidate(S.complement(f.ins), union.text, f.ins, f.inserted),
+		hidden: S.union(S.expand(union.hidden, f.ins), S.expand(f.del, f.ins)),
+	});
+
+	const unionOf = (set: Set<string>): Union => {
+		const k = key(set);
+		const hit = unions.get(k);
+		if (hit) return hit;
+		let union: Union = {text: base, hidden: base.length ? [base.length] : []};
+		const before = new Set<string>();
+		for (const id of Array.from(set).sort()) {
+			const f = form(id, before);
+			// Every edit must delete exactly the characters its author deleted.
+			if (pick(union.text, f.del, true) !== f.deleted) {
+				problems.push(`${id} deletes the wrong text`);
+			}
+			union = apply(f, union);
+			before.add(id);
+		}
+		unions.set(k, union);
+		return union;
+	};
+
+	// Edit `id` against the union string of `set`, which includes all it had seen.
+	const form = (id: string, set: Set<string>): Lifted => {
+		const k = id + "|" + key(set);
+		const hit = forms.get(k);
+		if (hit) return hit;
+		const op = ops.get(id)!;
+		const have = new Set(op.seen);
+		const start = unionOf(have);
+		const [insAuthor, inserted, delAuthor, deleted] = factor(op.edit);
+		let cur: Lifted = {
+			ins: S.interleave(insAuthor, start.hidden)[0],
+			inserted,
+			del: S.expand(delAuthor, start.hidden),
+			deleted,
+		};
+		for (const m of Array.from(set).sort()) {
+			if (op.seen.has(m)) continue;
+			const from = unionOf(have);
+			const mf = form(m, have);
+			// Stepping by m must reach the union string of `have + m`, or the
+			// replay would depend on the path taken.
+			const stepped = apply(mf, from);
+			const next = unionOf(new Set(have).add(m));
+			if (
+				stepped.text !== next.text ||
+				stepped.hidden.join() !== next.hidden.join()
+			) {
+				problems.push(`path to ${m} is not canonical`);
+			}
+			// The later id goes first when insertions tie at one position.
+			cur = {
+				...cur,
+				ins:
+					id > m
+						? S.interleave(cur.ins, mf.ins)[0]
+						: S.interleave(mf.ins, cur.ins)[1],
+				del: S.expand(cur.del, mf.ins),
+			};
+			have.add(m);
+		}
+		forms.set(k, cur);
+		return cur;
+	};
+
+	return {
+		textOf(set: Set<string>): string {
+			const union = unionOf(set);
+			return pick(union.text, union.hidden, false);
+		},
+		problems,
+	};
+}
+
+// --- the simulation ---
+
+/** A random edit of `text` which inserts characters never used before. */
+function randomEdit(text: string, fresh: (n: number) => string): Edit | null {
+	const builder = Edit.builder(text);
+	let rem = text.length;
+	let changed = false;
+	for (let j = ri(3) + 1; j > 0; j--) {
+		const kind = ri(3);
+		if (kind === 0) {
+			builder.insert(fresh(ri(2) + 1));
+			changed = true;
+		} else {
+			const n = Math.min(ri(2) + 1, rem);
+			if (!n) continue;
+			if (kind === 1) {
+				builder.retain(n);
+			} else {
+				builder.delete(n);
+				changed = true;
+			}
+			rem -= n;
+		}
+	}
+	return changed ? builder.build() : null;
+}
+
+/**
+ * Runs replicas through random edits and deliveries and checks each against
+ * the reference after every step. Returns a description of the first problem.
+ *
+ * With `relay`, replica 0 is a server: clients send only to it, and it
+ * forwards what it integrates to each client in the order it integrated them.
+ * Without it, any replica may be handed any message at any time, including
+ * one whose parents have not arrived, and including repeats.
+ */
+function simulate(
+	nReplicas: number,
+	nSteps: number,
+	editChance: number,
+	relay: boolean,
+): string | null {
+	let nextChar = 0x4e00;
+	const fresh = (n: number) => {
+		let s = "";
+		for (let i = 0; i < n; i++) s += String.fromCharCode(nextChar++);
+		return s;
+	};
+	const base = fresh(ri(4));
+	const replicas = Array.from(
+		{length: nReplicas},
+		(_, i) => new Replica(String(i), base),
+	);
+	const messages: Array<ReplicaMessage> = [];
+	const ops = new Map<string, Op>();
+	const reference = createReference(base, ops);
+	const inserted = new Set<string>(base);
+	const deleted = new Set<string>();
+	// Relay queues: what each client has yet to send up, and yet to receive.
+	const up: Array<Array<ReplicaMessage>> = replicas.map(() => []);
+	const down: Array<Array<ReplicaMessage>> = replicas.map(() => []);
+
+	const integrated = (replica: Replica) =>
+		new Set(messages.filter((m) => replica.has(m.id)).map((m) => refId(m.id)));
+
+	const check = (replica: Replica, what: string): string | null => {
+		const want = reference.textOf(integrated(replica));
+		if (replica.value !== want) {
+			return `${what} at site ${replica.site}: got ${JSON.stringify(replica.value)}, reference has ${JSON.stringify(want)}`;
+		}
+		return reference.problems[0] ?? null;
+	};
+
+	const deliver = (replica: Replica, message: ReplicaMessage): string | null => {
+		const before = replica.value;
+		const size = replica.size;
+		// Through JSON, as a transport would send it.
+		const change = replica.receive(JSON.parse(JSON.stringify(message)));
+		if (change ? change.apply(before) !== replica.value : before !== replica.value) {
+			return `receive at site ${replica.site} returned an edit which does not match the change`;
+		}
+		if (relay && replica === replicas[0] && replica.size > size) {
+			for (let i = 1; i < nReplicas; i++) {
+				if (String(i) !== message.id[1]) down[i].push(message);
+			}
+		}
+		return check(replica, "after receive");
+	};
+
+	for (let step = 0; step < nSteps; step++) {
+		const index = relay ? 1 + ri(nReplicas - 1) : ri(nReplicas);
+		const replica = replicas[index];
+		if (rnd() < editChance) {
+			const text = replica.value;
+			const edit = randomEdit(text, fresh);
+			if (!edit) continue;
+			for (const op of edit.operations()) {
+				if (op.type === "insert") for (const c of op.value) inserted.add(c);
+				if (op.type === "delete") for (const c of op.value) deleted.add(c);
+			}
+			const seen = integrated(replica);
+			const message = replica.edit(edit);
+			ops.set(refId(message.id), {id: refId(message.id), seen, edit});
+			messages.push(message);
+			up[index].push(message);
+			if (replica.value !== edit.apply(text)) {
+				return "a local edit was not applied as written";
+			}
+			const problem = check(replica, "after local edit");
+			if (problem) return problem;
+		} else if (relay) {
+			// Move one message along one leg of the relay.
+			const problem =
+				rnd() < 0.5 && up[index].length
+					? deliver(replicas[0], up[index].shift()!)
+					: down[index].length
+						? deliver(replica, down[index].shift()!)
+						: null;
+			if (problem) return problem;
+		} else if (messages.length) {
+			const problem = deliver(replica, messages[ri(messages.length)]);
+			if (problem) return problem;
+		}
+	}
+
+	// Deliver everything which is outstanding.
+	if (relay) {
+		for (let i = 1; i < nReplicas; i++) {
+			for (const message of up[i].splice(0)) {
+				const problem = deliver(replicas[0], message);
+				if (problem) return problem;
+			}
+		}
+		for (let i = 1; i < nReplicas; i++) {
+			for (const message of down[i].splice(0)) {
+				const problem = deliver(replicas[i], message);
+				if (problem) return problem;
+			}
+		}
+	} else {
+		for (const replica of replicas) {
+			const order = messages.slice();
+			for (let i = order.length - 1; i > 0; i--) {
+				const j = ri(i + 1);
+				[order[i], order[j]] = [order[j], order[i]];
+			}
+			for (const message of order) {
+				const problem = deliver(replica, message);
+				if (problem) return problem;
+			}
+		}
+	}
+
+	const final = replicas[0].value;
+	for (const replica of replicas) {
+		if (replica.size !== messages.length) {
+			return `site ${replica.site} integrated ${replica.size} of ${messages.length} edits`;
+		}
+		if (replica.value !== final) return "replicas disagree after full delivery";
+	}
+
+	// No character is lost, kept after being deleted, or duplicated.
+	const chars = new Set(final);
+	const expected = Array.from(inserted).filter((c) => !deleted.has(c));
+	if (
+		chars.size !== final.length ||
+		chars.size !== expected.length ||
+		!expected.every((c) => chars.has(c))
+	) {
+		return "the final document has the wrong characters";
+	}
+
+	return null;
+}
+
+function runs(
+	count: number,
+	nReplicas: number,
+	nSteps: number,
+	editChance: number,
+	relay = false,
+) {
+	seed = 1;
+	for (let r = 0; r < count; r++) {
+		const problem = simulate(nReplicas, nSteps, editChance, relay);
+		if (problem) Assert.unreachable(`run ${r}: ${problem}`);
+	}
+}
+
+test("matches the reference: three replicas, heavy concurrency", () => {
+	runs(60, 3, 24, 0.5);
+});
+
+test("matches the reference: five replicas, heavy concurrency", () => {
+	runs(12, 5, 36, 0.5);
+});
+
+test("matches the reference: three replicas, mostly in sync", () => {
+	runs(60, 3, 60, 0.1);
+});
+
+test("matches the reference: clients around a relaying server", () => {
+	runs(40, 4, 40, 0.4, true);
+});
+
+// --- the basics ---
+
+test("a local edit returns a message with an id, parents and parts", () => {
+	const replica = new Replica("a", "hello");
+	const first = replica.edit(new Edit([5, "", " world", 5]));
+	Assert.equal(first, {id: [1, "a"], parents: [], edit: [5, "", " world", 5]});
+	const second = replica.edit(new Edit([0, "h", "H", 11]));
+	Assert.equal(second, {
+		id: [2, "a"],
+		parents: [[1, "a"]],
+		edit: [0, "h", "H", 11],
+	});
+	Assert.is(replica.value, "Hello world");
+});
+
+test("a local edit for the wrong length throws", () => {
+	const replica = new Replica("a", "hello");
+	Assert.throws(() => replica.edit(new Edit([3, "", "x", 3])), /length/);
+	Assert.is(replica.value, "hello");
+});
+
+test("receive returns the edit which was applied", () => {
+	const a = new Replica("a", "hello");
+	const b = new Replica("b", "hello");
+	const message = a.edit(new Edit([5, "", "!", 5]));
+	const change = b.receive(message)!;
+	Assert.equal(change.parts, [5, "", "!", 5]);
+	Assert.is(b.value, "hello!");
+});
+
+test("receive ignores a message it has already integrated", () => {
+	const a = new Replica("a", "hello");
+	const b = new Replica("b", "hello");
+	const message = a.edit(new Edit([5, "", "!", 5]));
+	b.receive(message);
+	Assert.is(b.receive(message), null);
+	Assert.is(b.value, "hello!");
+	Assert.is(b.size, 1);
+});
+
+test("a message which arrives before its parent waits for it", () => {
+	const a = new Replica("a", "hello");
+	const b = new Replica("b", "hello");
+	const first = a.edit(new Edit([5, "", "!", 5]));
+	const second = a.edit(new Edit([0, "h", "H", 6]));
+	Assert.is(b.receive(second), null);
+	Assert.is(b.value, "hello");
+	const change = b.receive(first)!;
+	Assert.is(b.value, "Hello!");
+	Assert.is(change.apply("hello"), "Hello!");
+	Assert.is(b.size, 2);
+});
+
+test("concurrent edits converge in either order of arrival", () => {
+	const a = new Replica("a", "hello world");
+	const b = new Replica("b", "hello world");
+	const fromA = a.edit(new Edit([0, "hello", "goodbye", 11]));
+	const fromB = b.edit(new Edit([6, "world", "there", 11]));
+	a.receive(fromB);
+	b.receive(fromA);
+	Assert.is(a.value, "goodbye there");
+	Assert.is(b.value, "goodbye there");
+});
+
+test("an insertion inside text which is concurrently deleted survives", () => {
+	const a = new Replica("a", "abcd");
+	const b = new Replica("b", "abcd");
+	const fromA = a.edit(new Edit([2, "", "X", 4]));
+	const fromB = b.edit(new Edit([1, "bc", "", 4]));
+	a.receive(fromB);
+	b.receive(fromA);
+	Assert.is(a.value, "aXd");
+	Assert.is(b.value, "aXd");
+});
+
+test("the returned edit places a character among identical ones exactly", () => {
+	// Both insert "a" between the two a's. A diff of the before and after
+	// text could not say which "a" is new; the returned edit does.
+	const a = new Replica("a", "aa");
+	const b = new Replica("b", "aa");
+	const fromA = a.edit(new Edit([1, "", "a", 2]));
+	const fromB = b.edit(new Edit([1, "", "a", 2]));
+	// b's id is later, so b's insertion goes first.
+	Assert.equal(a.receive(fromB)!.parts, [1, "", "a", 3]);
+	Assert.equal(b.receive(fromA)!.parts, [2, "", "a", 3]);
+	Assert.is(a.value, "aaaa");
+	Assert.is(b.value, "aaaa");
+});
+
+test("three edits which transform() cannot order consistently", () => {
+	// One inserts after "b", one deletes "b", one inserts before it. Once
+	// "b" is gone the two insertions sit at the same position, and plain
+	// transform orders them by priority instead of by where they were.
+	const sites = ["a", "b", "c"].map((site) => new Replica(site, "b"));
+	const messages = [
+		sites[0].edit(new Edit([1, "", "A", 1])),
+		sites[1].edit(new Edit([0, "b", "", 1])),
+		sites[2].edit(new Edit([0, "", "C", 1])),
+	];
+	const orders = [
+		[0, 1, 2],
+		[2, 1, 0],
+		[1, 0, 2],
+		[1, 2, 0],
+	];
+	for (const order of orders) {
+		const replica = new Replica("z", "b");
+		for (const i of order) replica.receive(messages[i]);
+		Assert.is(replica.value, "CA");
+	}
+});
+
+test("surrogate pairs stay whole when one is replaced and deleted", () => {
+	const a = new Replica("a", "😀");
+	const b = new Replica("b", "😀");
+	const fromA = a.edit(Edit.diff("😀", "😁"));
+	const fromB = b.edit(Edit.diff("😀", ""));
+	a.receive(fromB);
+	b.receive(fromA);
+	Assert.is(a.value, "😁");
+	Assert.is(b.value, "😁");
+});
+
+// --- two people typing at the same place ---
+
+function typing(
+	type: (replica: Replica, text: string) => Array<ReplicaMessage>,
+): string {
+	const a = new Replica("a", "[]");
+	const b = new Replica("b", "[]");
+	const fromA = type(a, "abc");
+	const fromB = type(b, "xyz");
+	for (const message of fromB) a.receive(message);
+	for (const message of fromA) b.receive(message);
+	Assert.is(a.value, b.value);
+	return a.value;
+}
+
+test("typing forward at the same place keeps each run together", () => {
+	const value = typing((replica, text) =>
+		Array.from(text, (c, i) =>
+			replica.edit(new Edit([1 + i, "", c, replica.value.length])),
+		),
+	);
+	Assert.is(value, "[xyzabc]");
+});
+
+test("one edit each at the same place keeps each edit together", () => {
+	const value = typing((replica, text) => [
+		replica.edit(new Edit([1, "", text, replica.value.length])),
+	]);
+	Assert.is(value, "[xyzabc]");
+});
+
+test("KNOWN GAP: typing backward at the same place interleaves", () => {
+	// Each character is inserted before the previous one. An insertion stays
+	// next to its left neighbour, which here is "[" for every character, so
+	// the two runs are woven together. Keeping them apart needs the right
+	// neighbour to be taken into account as well.
+	const value = typing((replica, text) =>
+		Array.from(text, (c) =>
+			replica.edit(new Edit([1, "", c, replica.value.length])),
+		),
+	);
+	Assert.is(value, "[zcybxa]");
+});
+
+test.run();

@@ -1,0 +1,334 @@
+import {Edit, Subseq as S, consolidate, factor, synthesize} from "./edit.js";
+
+/**
+ * Identifies an edit. Edits are ordered by clock, then by site. The clock is
+ * a Lamport clock: an edit's clock is greater than that of every edit its
+ * author had seen.
+ */
+export type ReplicaId = [clock: number, site: string];
+
+/** What one replica sends another for each edit. Safe to pass through JSON. */
+export interface ReplicaMessage {
+	id: ReplicaId;
+	/**
+	 * The latest edits the author had seen when making this one. Everything
+	 * those edits had seen is implied, so this is usually a single id.
+	 */
+	parents: Array<ReplicaId>;
+	/** The parts of an Edit against the author's document at the time. */
+	edit: Array<string | number>;
+}
+
+interface Entry {
+	id: ReplicaId;
+	key: string;
+	parents: Array<ReplicaId>;
+	edit: Edit;
+	/** For each site, the highest clock from that site which this edit has seen. */
+	seen: Map<string, number>;
+	/** The edit as it was last applied to this replica's document. */
+	applied: Edit;
+}
+
+function keyOf(id: ReplicaId): string {
+	return id[0] + "@" + id[1];
+}
+
+function compareIds(a: ReplicaId, b: ReplicaId): number {
+	return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
+}
+
+/** A subseq of the given length which includes nothing. */
+function none(length: number): S.Subseq {
+	return length ? [length] : [];
+}
+
+/** The parts of `text` which `subseq` includes, or the parts it excludes. */
+function pick(text: string, subseq: S.Subseq, included: boolean): string {
+	let result = "";
+	let i = 0;
+	for (const [length, isIncluded] of S.align(subseq, subseq)) {
+		if (isIncluded === included) {
+			result += text.slice(i, i + length);
+		}
+
+		i += length;
+	}
+
+	return result;
+}
+
+/**
+ * A copy of a document which can be edited independently and kept in sync
+ * with other copies by exchanging messages.
+ *
+ * A replica holds a plain string and a log of edits. Each local edit produces
+ * one message, which is sent to the other replicas once. Messages can arrive
+ * in any order and more than once. Replicas which have received the same
+ * messages hold the same string.
+ *
+ * It does not matter how the messages travel. A server which relays messages
+ * between clients is itself a replica, and so is each peer in a network with
+ * no server.
+ *
+ * An edit which has seen everything this replica knows is applied as written.
+ * Otherwise the replica rewinds to the latest point in its log which every
+ * later edit has seen, and replays the edits after it. The replay runs over a
+ * union string, which keeps deleted characters so that concurrent insertions
+ * can be ordered against them. The union string is rebuilt from the deleted
+ * text which edits carry, and is discarded when the replay is done.
+ */
+export class Replica {
+	readonly site: string;
+	#value: string;
+	#clock = 0;
+	#log: Array<Entry> = [];
+	#known = new Map<string, Entry>();
+	#heads = new Map<string, ReplicaId>();
+	#waiting: Array<ReplicaMessage> = [];
+
+	/**
+	 * @param site - A name for this replica which no other replica of the
+	 * document uses.
+	 * @param value - The starting document. Every replica must start from the
+	 * same value.
+	 */
+	constructor(site: string, value = "") {
+		this.site = site;
+		this.#value = value;
+	}
+
+	get value(): string {
+		return this.#value;
+	}
+
+	/** The number of edits this replica has integrated. */
+	get size(): number {
+		return this.#log.length;
+	}
+
+	/** Whether this replica has integrated the edit with the given id. */
+	has(id: ReplicaId): boolean {
+		return this.#known.has(keyOf(id));
+	}
+
+	/**
+	 * Applies an edit made on this replica, and returns the message to send
+	 * to the other replicas.
+	 */
+	edit(edit: Edit): ReplicaMessage {
+		const length = edit.parts[edit.parts.length - 1];
+		if (length !== this.#value.length) {
+			throw new Error(
+				`Edit is for a document of length ${length}, but the document has length ${this.#value.length}`,
+			);
+		}
+
+		const message: ReplicaMessage = {
+			id: [this.#clock + 1, this.site],
+			parents: Array.from(this.#heads.values()),
+			edit: edit.parts.slice(),
+		};
+		this.#integrate(message);
+		return message;
+	}
+
+	/**
+	 * Takes a message from another replica.
+	 *
+	 * Returns the edit which takes the previous value to the new value, or
+	 * null if the value did not change: the message was a duplicate, or it is
+	 * waiting for an edit it depends on.
+	 */
+	receive(message: ReplicaMessage): Edit | null {
+		if (this.has(message.id)) {
+			return null;
+		}
+
+		this.#waiting.push(message);
+		let change: Edit | null = null;
+		for (let progress = true; progress; ) {
+			progress = false;
+			for (let i = 0; i < this.#waiting.length; i++) {
+				const next = this.#waiting[i];
+				if (this.has(next.id)) {
+					this.#waiting.splice(i--, 1);
+				} else if (next.parents.every((parent) => this.has(parent))) {
+					this.#waiting.splice(i--, 1);
+					const step = this.#integrate(next);
+					change = change ? change.compose(step) : step;
+					progress = true;
+				}
+			}
+		}
+
+		return change;
+	}
+
+	#integrate(message: ReplicaMessage): Edit {
+		const {id, parents} = message;
+		const seen = new Map<string, number>();
+		for (const parent of parents) {
+			for (const [site, clock] of this.#known.get(keyOf(parent))!.seen) {
+				if ((seen.get(site) ?? 0) < clock) {
+					seen.set(site, clock);
+				}
+			}
+		}
+
+		seen.set(id[1], id[0]);
+		const entry: Entry = {
+			id,
+			key: keyOf(id),
+			parents,
+			edit: new Edit(message.edit),
+			seen,
+			applied: undefined!,
+		};
+
+		// An edit whose parents are exactly this replica's heads has seen
+		// everything here, and its id is greater than all of them.
+		const direct =
+			parents.length === this.#heads.size &&
+			parents.every((parent) => this.#heads.has(keyOf(parent)));
+
+		let position = this.#log.length;
+		while (position > 0 && compareIds(this.#log[position - 1].id, id) > 0) {
+			position--;
+		}
+
+		this.#log.splice(position, 0, entry);
+		this.#known.set(entry.key, entry);
+		for (const parent of parents) {
+			this.#heads.delete(keyOf(parent));
+		}
+
+		this.#heads.set(entry.key, id);
+		this.#clock = Math.max(this.#clock, id[0]);
+		if (direct) {
+			entry.applied = entry.edit;
+			this.#value = entry.edit.apply(this.#value);
+			return entry.edit;
+		}
+
+		return this.#replay(position, entry);
+	}
+
+	/** Whether every entry at or after `k` has seen every entry before `k`. */
+	#isCheckpoint(k: number): boolean {
+		const before = new Map<string, number>();
+		for (let a = 0; a < k; a++) {
+			// The log is in clock order, so the last entry for a site wins.
+			const [clock, site] = this.#log[a].id;
+			before.set(site, clock);
+		}
+
+		for (let b = k; b < this.#log.length; b++) {
+			const seen = this.#log[b].seen;
+			for (const [site, clock] of before) {
+				if ((seen.get(site) ?? 0) < clock) {
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	#replay(position: number, added: Entry): Edit {
+		let k = position;
+		while (!this.#isCheckpoint(k)) {
+			k--;
+		}
+
+		const window = this.#log.slice(k);
+
+		// Rewind the document to the checkpoint.
+		let union = this.#value;
+		for (let i = window.length - 1; i >= 0; i--) {
+			if (window[i] !== added) {
+				union = window[i].applied.invert().apply(union);
+			}
+		}
+
+		// Replay the window over a union string. Nothing is hidden at the
+		// checkpoint, because every edit in the window has seen everything
+		// before it.
+		let hidden = none(union.length);
+		const replayed: Array<{entry: Entry; ins: S.Subseq; del: S.Subseq}> = [];
+		for (const entry of window) {
+			// Split the union string by what this edit's author could see:
+			// characters from edits it had not seen, and characters which
+			// edits it had seen deleted.
+			let unseen = none(union.length);
+			let deletedBefore = none(union.length);
+			for (const other of replayed) {
+				const [clock, site] = other.entry.id;
+				if ((entry.seen.get(site) ?? 0) >= clock) {
+					deletedBefore = S.union(deletedBefore, other.del);
+				} else {
+					unseen = S.union(unseen, other.ins);
+				}
+			}
+
+			// Lift the edit from the author's document onto the union string.
+			// Its insertions go immediately after the character on their left
+			// in the author's document: before deleted characters at that
+			// position, and before insertions from earlier edits which the
+			// author had not seen. Staying next to the left neighbour keeps a
+			// run of typing together when someone else types at the same place.
+			const [insAuthor, inserted, delAuthor] = factor(entry.edit);
+			const invisible = S.shrink(deletedBefore, unseen);
+			const [insSeen] = S.interleave(insAuthor, invisible);
+			const delSeen = S.expand(delAuthor, invisible);
+			const [ins] = S.interleave(insSeen, unseen);
+			const del = S.expand(delSeen, unseen);
+
+			// The same edit against this replica's document, kept for the
+			// next rewind.
+			const deleting = S.difference(del, hidden);
+			entry.applied = synthesize(
+				S.shrink(ins, S.expand(hidden, ins)),
+				inserted,
+				S.shrink(deleting, hidden),
+				pick(union, deleting, true),
+			);
+
+			// Advance the union string.
+			union = consolidate(S.complement(ins), union, ins, inserted);
+			hidden = S.union(S.expand(hidden, ins), S.expand(del, ins));
+			for (const other of replayed) {
+				other.ins = S.expand(other.ins, ins);
+				other.del = S.expand(other.del, ins);
+			}
+
+			replayed.push({entry, ins, del: S.expand(del, ins)});
+		}
+
+		this.#value = pick(union, hidden, false);
+
+		// The change to this replica's document is what the added edit
+		// contributes to the union string: its insertions, and the characters
+		// only it deleted. The other edits in the window were already here.
+		let hiddenByOthers = none(union.length);
+		let own = replayed[0];
+		for (const other of replayed) {
+			if (other.entry === added) {
+				own = other;
+			} else {
+				hiddenByOthers = S.union(hiddenByOthers, other.del);
+			}
+		}
+
+		const deleting = S.difference(own.del, hiddenByOthers);
+		return synthesize(
+			S.shrink(own.ins, hiddenByOthers),
+			factor(added.edit)[1],
+			S.shrink(
+				S.shrink(deleting, own.ins),
+				S.shrink(hiddenByOthers, own.ins),
+			),
+			pick(union, deleting, true),
+		);
+	}
+}

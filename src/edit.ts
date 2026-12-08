@@ -250,6 +250,10 @@ export class Edit {
 	 *
 	 * Insertions are never dropped: text inserted inside a range which the
 	 * other edit deletes survives, and the deletion is split around it.
+	 *
+	 * This is correct for two parties, such as a client and a server which
+	 * orders every edit. It is not enough for three or more peers which
+	 * exchange edits directly; use Replica for that.
 	 */
 	transform(that: Edit): [Edit, Edit] {
 		const [insertSeqL, insertedL, deleteSeqL, deletedL] = factor(this);
@@ -564,7 +568,8 @@ export class Edit {
 	}
 }
 
-function synthesize(
+/** @internal */
+export function synthesize(
 	insertSeq: Subseq,
 	inserted: string,
 	deleteSeq: Subseq,
@@ -713,7 +718,8 @@ function commonSuffixLength(text1: string, text2: string): number {
 	return mid;
 }
 
-function factor(edit: Edit): [Subseq, string, Subseq, string] {
+/** @internal */
+export function factor(edit: Edit): [Subseq, string, Subseq, string] {
 	const insertSeq: Array<number> = [];
 	const deleteSeq: Array<number> = [];
 	let inserted = "";
@@ -753,8 +759,10 @@ function factor(edit: Edit): [Subseq, string, Subseq, string] {
  *
  * The subseqs must have the same length, and the included segments of these
  * subseqs may not overlap.
+ *
+ * @internal
  */
-function consolidate(
+export function consolidate(
 	subseq1: Subseq,
 	text1: string,
 	subseq2: Subseq,
