@@ -34,6 +34,11 @@
       "import": "./dist/state.js",
       "require": "./dist/state.cjs"
     },
+    "./replica.js": {
+      "types": "./dist/replica.d.ts",
+      "import": "./dist/replica.js",
+      "require": "./dist/replica.cjs"
+    },
     ".": {
       "types": "./dist/contentarea.d.ts",
       "import": "./dist/contentarea.js",
@@ -63,6 +68,11 @@
       "types": "./dist/state.d.ts",
       "import": "./dist/state.js",
       "require": "./dist/state.cjs"
+    },
+    "./replica": {
+      "types": "./dist/replica.d.ts",
+      "import": "./dist/replica.js",
+      "require": "./dist/replica.cjs"
     },
     "./package.json": "./dist/package.json"
   },

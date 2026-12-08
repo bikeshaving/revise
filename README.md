@@ -112,7 +112,8 @@ strings.
 - `transform(that): [Edit, Edit]` — Transform two concurrent edits so that each
   can be applied after the other. When both insert at the same position, the
   insertion from `this` goes first. Text inserted inside a range which the
-  other edit deletes is kept.
+  other edit deletes is kept. This is enough for two parties, such as a client
+  and a server which orders every edit; for anything else, use `Replica`.
 - `normalize(): Edit` — Normalize the edit (remove no-ops).
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`
@@ -143,6 +144,48 @@ update all key positions.
 
 - `keyAt(index): number` — Get or create a stable key for a text position.
 - `transform(edit): void` — Update all key positions after an edit.
+
+### `@b9g/revise/replica.js`
+
+**`Replica`** — A copy of a document which can be edited independently and
+kept in sync with other copies by exchanging messages. Each local edit
+produces one small message, which is sent once. Messages may arrive in any
+order and more than once, and replicas which have received the same messages
+hold the same text. How messages travel is up to you: a server which relays
+them is itself a replica, and so is each peer in a network without one.
+
+```js
+import {Edit} from "@b9g/revise/edit.js";
+import {Replica} from "@b9g/revise/replica.js";
+
+const alice = new Replica("alice", "hello");
+const bob = new Replica("bob", "hello");
+
+const fromAlice = alice.edit(new Edit([5, "", " world", 5]));
+const fromBob = bob.edit(new Edit([0, "h", "H", 5]));
+
+alice.receive(fromBob);
+bob.receive(fromAlice);
+alice.value; // "Hello world"
+bob.value; // "Hello world"
+```
+
+- `new Replica(site, value?)` — `site` must be unique among the replicas of a
+  document, and every replica must start from the same `value`.
+- `value: string` — The current text.
+- `edit(edit): ReplicaMessage` — Apply a local edit and return the message to
+  send to other replicas.
+- `receive(message): Edit | null` — Integrate a message. Returns the edit which
+  takes the previous value to the new one, or `null` if the value did not
+  change (a duplicate, or a message waiting for one it depends on).
+- `has(id): boolean`, `size: number`
+
+A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
+the latest edits its author had seen, and the parts of a plain `Edit`. It is
+safe to send as JSON.
+
+The log of edits is kept for the life of the replica. Trimming it, and
+bringing in a replica which starts from a later value, are not handled yet.
 
 ### `@b9g/revise/state.js`
 
