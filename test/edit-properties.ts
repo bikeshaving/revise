@@ -706,4 +706,82 @@ test("normalize + invert: normalizing before invert doesn't change result", () =
 	);
 });
 
+// --- Surrogate pairs ---
+//
+// These emoji share their first half (\ud83d), and some share their second
+// half with 🨀 and 🨁 (\ud83e), so that trimming a common prefix or suffix
+// one code unit at a time would cut pairs in half.
+
+const emoji = fc.constantFrom("😀", "😁", "😂", "🨀", "🨁", "a");
+const emojiText = fc.array(emoji, {maxLength: 6}).map((chars) => chars.join(""));
+
+function isWellFormed(text: string): boolean {
+	return !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(
+		text,
+	);
+}
+
+/** Whether every boundary of the edit falls between whole characters of `base`. */
+function isAligned(edit: Edit, base: string): boolean {
+	for (const op of edit.operations()) {
+		if (op.type === "insert") {
+			if (!isWellFormed(op.value)) {
+				return false;
+			}
+		} else if (!isWellFormed(base.slice(op.start, op.end))) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+test("surrogates: diff never splits a pair", () => {
+	fc.assert(
+		fc.property(emojiText, emojiText, fc.nat(12), (a, b, hint) => {
+			Assert.ok(isAligned(Edit.diff(a, b), a));
+			Assert.ok(isAligned(Edit.diff(a, b, hint), a));
+			Assert.is(Edit.diff(a, b, hint).apply(a), b);
+		}),
+		{numRuns: 2000},
+	);
+});
+
+test("surrogates: normalize never splits a pair", () => {
+	fc.assert(
+		fc.property(emojiText, emojiText, emojiText, emojiText, (a, b, c, d) => {
+			// Replace b with c in the middle of a document.
+			const base = a + b + d;
+			const edit = Edit.builder(base)
+				.retain(a.length)
+				.insert(c)
+				.delete(b.length)
+				.retain(d.length)
+				.build();
+			const normalized = edit.normalize();
+			Assert.ok(isAligned(normalized, base));
+			Assert.is(normalized.apply(base), a + c + d);
+		}),
+		{numRuns: 2000},
+	);
+});
+
+test("surrogates: concurrent edits from diff converge on well-formed text", () => {
+	fc.assert(
+		fc.property(emojiText, emojiText, emojiText, emojiText, (base, a, b, c) => {
+			const editA = Edit.diff(base, a);
+			const editB = Edit.diff(base, b);
+			const [a1, b1] = editA.transform(editB);
+			Assert.ok(isAligned(a1, b));
+			Assert.ok(isAligned(b1, a));
+			const merged = a1.apply(b);
+			Assert.is(merged, b1.apply(a));
+			Assert.ok(isWellFormed(merged), JSON.stringify(merged));
+			// A later edit composed onto one side stays aligned too.
+			Assert.ok(isAligned(editA.compose(Edit.diff(a, c)), base));
+		}),
+		{numRuns: 2000},
+	);
+});
+
 test.run();

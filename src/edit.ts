@@ -558,6 +558,9 @@ export class Edit {
 		if (prefix + suffix > Math.min(text1.length, text2.length)) {
 			if (startHint != null && startHint >= 0) {
 				prefix = Math.min(prefix, startHint);
+				if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
+					prefix--;
+				}
 			}
 
 			// Recalculate suffix for the sliced strings
@@ -659,6 +662,18 @@ function synthesize(
 }
 
 /** @returns The length of the common prefix between two strings. */
+function isHighSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * The length of the longest common prefix which does not end in the middle
+ * of a surrogate pair.
+ */
 function commonPrefixLength(text1: string, text2: string): number {
 	let min = 0;
 	let max = Math.min(text1.length, text2.length);
@@ -671,10 +686,21 @@ function commonPrefixLength(text1: string, text2: string): number {
 		}
 		mid = Math.floor((max - min) / 2 + min);
 	}
+
+	// Do not end the prefix between the two halves of a surrogate pair.
+	if (mid > 0 && isHighSurrogate(text1.charCodeAt(mid - 1))) {
+		mid--;
+	}
+
 	return mid;
 }
 
 /** @returns The length of the common suffix between two strings. */
+
+/**
+ * The length of the longest common suffix which does not start in the middle
+ * of a surrogate pair.
+ */
 function commonSuffixLength(text1: string, text2: string): number {
 	let min = 0;
 	let max = Math.min(text1.length, text2.length);
@@ -690,6 +716,12 @@ function commonSuffixLength(text1: string, text2: string): number {
 		}
 		mid = Math.floor((max - min) / 2 + min);
 	}
+
+	// Do not start the suffix between the two halves of a surrogate pair.
+	if (mid > 0 && isLowSurrogate(text1.charCodeAt(text1.length - mid))) {
+		mid--;
+	}
+
 	return mid;
 }
 
