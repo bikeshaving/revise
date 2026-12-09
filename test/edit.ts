@@ -758,4 +758,72 @@ test("transform canceled: no canceled inserts gives identical behavior", () => {
 	Assert.is(converged, "XabcY");
 });
 
+// Surrogate pairs: characters outside the Basic Multilingual Plane, such as
+// most emoji, take two UTF-16 code units. An edit must not separate them.
+
+test("diff does not split a surrogate pair which shares its first half", () => {
+	// 😀 is \ud83d\ude00 and 😁 is \ud83d\ude01.
+	Assert.equal(Edit.diff("😀", "😁").parts, [0, "😀", "😁", 2]);
+	Assert.equal(Edit.diff("a😀b", "a😁b").parts, [1, "😀", "😁", 4]);
+});
+
+test("diff does not split a surrogate pair which shares its second half", () => {
+	// 😀 is \ud83d\ude00 and 🨀 is \ud83e\ude00.
+	Assert.equal(Edit.diff("😀", "🨀").parts, [0, "😀", "🨀", 2]);
+	Assert.equal(Edit.diff("a😀b", "a🨀b").parts, [1, "😀", "🨀", 4]);
+});
+
+test("diff does not split a surrogate pair when inserting or deleting", () => {
+	Assert.equal(Edit.diff("😀", "😀😁").parts, [2, "", "😁", 2]);
+	Assert.equal(Edit.diff("😀😁", "😀").parts, [2, "😁", "", 4]);
+	Assert.equal(Edit.diff("😁", "😀😁").parts, [0, "", "😀", 2]);
+	Assert.equal(Edit.diff("x😀", "x😁😀").parts, [1, "", "😁", 3]);
+});
+
+test("diff does not split a surrogate pair with a hint inside a run", () => {
+	// The hint points between the halves of the second 😀.
+	Assert.equal(Edit.diff("😀😀", "😀😀😀", 3).parts, [2, "", "😀", 4]);
+});
+
+test("normalize does not split a surrogate pair", () => {
+	Assert.equal(new Edit([0, "😀", "😁", 2]).normalize().parts, [
+		0,
+		"😀",
+		"😁",
+		2,
+	]);
+	Assert.equal(new Edit([0, "a😀b", "a😁b", 4]).normalize().parts, [
+		1,
+		"😀",
+		"😁",
+		4,
+	]);
+	Assert.equal(new Edit([0, "😀", "🨀", 2]).normalize().parts, [
+		0,
+		"😀",
+		"🨀",
+		2,
+	]);
+});
+
+test("transform keeps surrogate pairs whole when one is replaced and deleted", () => {
+	const base = "😀";
+	const replace = Edit.diff(base, "😁");
+	const remove = Edit.diff(base, "");
+	const [replace1, remove1] = replace.transform(remove);
+	const result = replace1.apply(remove.apply(base));
+	Assert.is(result, remove1.apply(replace.apply(base)));
+	Assert.ok(result === "" || result === "😁", JSON.stringify(result));
+});
+
+test("transform keeps surrogate pairs whole when one is replaced twice", () => {
+	const base = "😀";
+	const a = Edit.diff(base, "😁");
+	const b = Edit.diff(base, "😂");
+	const [a1, b1] = a.transform(b);
+	const result = a1.apply(b.apply(base));
+	Assert.is(result, b1.apply(a.apply(base)));
+	Assert.is(result, "😁😂");
+});
+
 test.run();
