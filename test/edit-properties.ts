@@ -706,6 +706,65 @@ test("normalize + invert: normalizing before invert doesn't change result", () =
 	);
 });
 
+test("transform: no inserted text is dropped", () => {
+  // Inserted text uses letters the base never contains, so that normalize()
+  // has nothing in common with the deleted text to trim.
+  const insert = fc
+    .array(fc.constantFrom("x", "y"), { minLength: 1, maxLength: 3 })
+    .map((chars) => chars.join(""));
+  const edit = (base: string) =>
+    fc
+      .array(
+        fc.oneof(
+          fc.record({
+            type: fc.constant("retain" as const),
+            n: fc.integer({ min: 1, max: 3 }),
+          }),
+          fc.record({
+            type: fc.constant("delete" as const),
+            n: fc.integer({ min: 1, max: 3 }),
+          }),
+          fc.record({ type: fc.constant("insert" as const), value: insert }),
+        ),
+        { maxLength: 6 },
+      )
+      .map((ops) => {
+        const builder = Edit.builder(base);
+        let remaining = base.length;
+        for (const op of ops) {
+          if (op.type === "insert") {
+            builder.insert(op.value);
+          } else {
+            const n = Math.min(op.n, remaining);
+            if (n) {
+              if (op.type === "retain") builder.retain(n);
+              else builder.delete(n);
+              remaining -= n;
+            }
+          }
+        }
+        return builder.build();
+      });
+  const insertedText = (e: Edit) =>
+    e
+      .operations()
+      .map((op) => (op.type === "insert" ? op.value : ""))
+      .join("");
+  const pair = fc
+    .array(fc.constantFrom("a", "b"), { maxLength: 8 })
+    .map((chars) => chars.join(""))
+    .chain((base) => fc.tuple(fc.constant(base), edit(base), edit(base)));
+  fc.assert(
+    fc.property(pair, ([base, a, b]) => {
+      const [a1, b1] = a.transform(b);
+      Assert.is(insertedText(a1), insertedText(a));
+      Assert.is(insertedText(b1), insertedText(b));
+      Assert.is(a1.apply(b.apply(base)), b1.apply(a.apply(base)));
+    }),
+    { numRuns: 2000 },
+  );
+});
+
 // --- Surrogate pairs ---
 //
 // These emoji share their first half (\ud83d), and some share their second

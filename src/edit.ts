@@ -247,25 +247,16 @@ export class Edit {
 	 *
 	 * When both edits insert at the same position, `this` (A) gets left
 	 * priority (its insertion appears first in the converged result).
+	 *
+	 * Insertions are never dropped: text inserted inside a range which the
+	 * other edit deletes survives, and the deletion is split around it.
 	 */
 	transform(that: Edit): [Edit, Edit] {
 		const [insertSeqL, insertedL, deleteSeqL, deletedL] = factor(this);
 		const [insertSeqR, insertedR, deleteSeqR, deletedR] = factor(that);
 
-		// Detect canceled insertions (inserts strictly inside the other side's deletion).
-		const maskL = S.mask(insertSeqL, deleteSeqR);
-		const maskR = S.mask(insertSeqR, deleteSeqL);
-		const hasCanceledL = S.measure(maskL).includedLength > 0;
-		const hasCanceledR = S.measure(maskR).includedLength > 0;
-
-		// Clean canceled insertions before transforming.
-		const insertSeqL1 = hasCanceledL ? S.shrink(insertSeqL, maskL) : insertSeqL;
-		const insertedL1 = hasCanceledL ? erase(insertSeqL, insertedL, maskL) : insertedL;
-		const insertSeqR1 = hasCanceledR ? S.shrink(insertSeqR, maskR) : insertSeqR;
-		const insertedR1 = hasCanceledR ? erase(insertSeqR, insertedR, maskR) : insertedR;
-
 		// Interleave to establish a combined coordinate space and resolve insertion ordering.
-		const [insertSeqL2, insertSeqR2] = S.interleave(insertSeqL1, insertSeqR1);
+		const [insertSeqL2, insertSeqR2] = S.interleave(insertSeqL, insertSeqR);
 
 		// Lift deleteSeqs from base into the combined space.
 		const insertSeqUnion = S.union(insertSeqL2, insertSeqR2);
@@ -291,21 +282,18 @@ export class Edit {
 		const deleteOnlyR1 = S.shrink(deleteOnlyR, deleteSeqL1);
 		const deleteSeqR2 = S.shrink(deleteOnlyR1, insertSeqR3);
 
-		let resultL = synthesize(insertSeqL3, insertedL1, deleteSeqL2, deletedL1).normalize();
-		let resultR = synthesize(insertSeqR3, insertedR1, deleteSeqR2, deletedR1).normalize();
-
-		// Compose deletion edits to strip canceled inserts from each side's output.
-		if (hasCanceledR) {
-			const canceledTextR = erase(insertSeqR, insertedR, S.difference(insertSeqR, maskR));
-			const canceledSeqR = S.shrink(maskR, S.expand(deleteSeqR, insertSeqR));
-			resultL = synthesize(S.clear(canceledSeqR), "", canceledSeqR, canceledTextR).compose(resultL);
-		}
-		if (hasCanceledL) {
-			const canceledTextL = erase(insertSeqL, insertedL, S.difference(insertSeqL, maskL));
-			const canceledSeqL = S.shrink(maskL, S.expand(deleteSeqL, insertSeqL));
-			resultR = synthesize(S.clear(canceledSeqL), "", canceledSeqL, canceledTextL).compose(resultR);
-		}
-
+		const resultL = synthesize(
+			insertSeqL3,
+			insertedL,
+			deleteSeqL2,
+			deletedL1,
+		).normalize();
+		const resultR = synthesize(
+			insertSeqR3,
+			insertedR,
+			deleteSeqR2,
+			deletedR1,
+		).normalize();
 		return [resultL, resultR];
 	}
 
