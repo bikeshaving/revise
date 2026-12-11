@@ -204,3 +204,29 @@ together value, keyer, history, and selection.
 - `canRedo(): boolean`
 - `checkpoint(): void` — Break the current edit group.
 - `reset(value?): void` — Reset all state.
+
+#### Collaboration
+
+Give `EditableState` a `site` and a `send` callback to keep several copies of
+a document in sync. Each copy uses a [`Replica`](#b9grevisereplicajs) inside.
+
+```js
+const state = new EditableState({
+  value: "hello",
+  site: "alice",
+  send: (message) => socket.send(JSON.stringify(message)),
+});
+
+socket.onmessage = (event) => state.receive(JSON.parse(event.data));
+```
+
+- `receive(message): boolean` — Apply an edit from another copy. Returns
+  whether the value changed. The selection moves with the text around it
+  instead of jumping to the remote change.
+- `undo()` and `redo()` are selective: they take back this copy's own edits
+  where that text is now, and leave everyone else's edits in place. A group
+  with nothing left to undo, such as text someone else has since deleted, is
+  skipped.
+- `replica: Replica | undefined` — The replica, when a site was given.
+- `reset(value)` starts a new replica, so every copy must reset to the same
+  value.
