@@ -1,15 +1,23 @@
-import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
 import {EditHistory} from "./history.js";
 import {Keyer} from "./keyer.js";
+import {Replica} from "./replica.js";
+import type {ReplicaId, ReplicaMessage} from "./replica.js";
+import type {SelectionRange} from "./contentarea.js";
 
 const _value = Symbol.for("EditableState._value");
 const _history = Symbol.for("EditableState._history");
 const _keyer = Symbol.for("EditableState._keyer");
 const _selection = Symbol.for("EditableState._selection");
 const _source = Symbol.for("EditableState._source");
+const _replica = Symbol.for("EditableState._replica");
+const _send = Symbol.for("EditableState._send");
+const _reverts = Symbol.for("EditableState._reverts");
+const _publish = Symbol.for("EditableState._publish");
+const _revert = Symbol.for("EditableState._revert");
 
 export type {SelectionRange};
+export type {ReplicaMessage};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	const ops = edit.operations();
@@ -39,19 +47,84 @@ export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	return {start: start!, end: end!, direction: "none"};
 }
 
+/**
+ * Where `index` in the old text ends up after `edit`. An index inside
+ * deleted text moves to where the deletion was. An index where text is
+ * inserted stays before the insertion, unless `after` is true.
+ */
+function mapIndex(edit: Edit, index: number, after: boolean): number {
+	let oldIndex = 0;
+	let newIndex = 0;
+	for (const op of edit.operations()) {
+		if (op.type === "insert") {
+			if (index === oldIndex && !after) {
+				return newIndex;
+			}
+
+			newIndex += op.value.length;
+		} else {
+			const length = op.end - op.start;
+			if (index < oldIndex + length) {
+				return op.type === "retain" ? newIndex + index - oldIndex : newIndex;
+			}
+
+			oldIndex += length;
+			if (op.type === "retain") {
+				newIndex += length;
+			}
+		}
+	}
+
+	return newIndex + index - oldIndex;
+}
+
+/**
+ * Moves a selection through an edit which someone else made. Text inserted
+ * at either end of a range stays outside it, and text inserted at a caret
+ * goes after the caret.
+ */
+export function mapSelection(
+	selection: SelectionRange,
+	edit: Edit,
+): SelectionRange {
+	if (selection.start === selection.end) {
+		const index = mapIndex(edit, selection.start, false);
+		return {start: index, end: index, direction: selection.direction};
+	}
+
+	const start = mapIndex(edit, selection.start, true);
+	const end = Math.max(start, mapIndex(edit, selection.end, false));
+	return {start, end, direction: selection.direction};
+}
+
+export interface EditableStateOptions {
+	value?: string;
+
+	/**
+	 * Turns on collaboration. A name for this copy of the document which no
+	 * other copy uses. Every copy must start from the same value.
+	 */
+	site?: string;
+
+	/** Called with the message for each local edit, to send to other copies. */
+	send?: (message: ReplicaMessage) => void;
+}
+
 export class EditableState {
 	declare [_value]: string;
 	declare [_history]: EditHistory;
 	declare [_keyer]: Keyer;
 	declare [_selection]: SelectionRange | undefined;
 	declare [_source]: string | null;
-	constructor(options?: {value?: string}) {
-		this[_value] = options?.value ?? "";
-		this[_history] = new EditHistory();
-		this[_keyer] = new Keyer();
-		this[_selection] = undefined;
-		this[_source] = null;
-	}
+	declare [_replica]: Replica | undefined;
+	declare [_send]: ((message: ReplicaMessage) => void) | undefined;
+
+	/**
+	 * For each group of edits in the history, the ids of the edits which
+	 * undoing or redoing it should revert: at first the group's own edits,
+	 * then whichever edit last undid or redid them.
+	 */
+	declare [_reverts]: WeakMap<Edit, ReplicaId[]>;
 
 	get value(): string {
 		return this[_value];
@@ -73,6 +146,24 @@ export class EditableState {
 		return this[_source];
 	}
 
+	/** The replica which syncs this document, if a site was given. */
+	get replica(): Replica | undefined {
+		return this[_replica];
+	}
+
+	constructor(options?: EditableStateOptions) {
+		this[_reverts] = new WeakMap<Edit, ReplicaId[]>();
+		this[_value] = options?.value ?? "";
+		this[_history] = new EditHistory();
+		this[_keyer] = new Keyer();
+		this[_selection] = undefined;
+		this[_source] = null;
+		this[_send] = options?.send;
+		if (options?.site != null) {
+			this[_replica] = new Replica(options.site, this[_value]);
+		}
+	}
+
 	applyEdit(
 		edit: Edit,
 		options?: string | {source?: string; history?: boolean},
@@ -87,13 +178,62 @@ export class EditableState {
 		}
 
 		edit = edit.normalize();
+		const message = this[_publish](edit);
 		this[_value] = edit.apply(this[_value]);
 		this[_keyer].transform(edit);
 		if (recordHistory && source !== "history") {
+			const previous = this[_history].current;
 			this[_history].append(edit);
+			const current = this[_history].current;
+			if (message && current) {
+				// The history composes consecutive simple edits into one group.
+				const grouped = current !== edit && previous
+					? this[_reverts].get(previous)
+					: undefined;
+				this[_reverts].set(current, [...(grouped ?? []), message.id]);
+			}
 		}
 		this[_selection] = selectionRangeFromEdit(edit);
 		this[_source] = source ?? null;
+	}
+
+	/** Passes a local edit to the replica and sends its message. */
+	[_publish](edit: Edit): ReplicaMessage | undefined {
+		if (!this[_replica] || edit.parts.length === 1) {
+			return undefined;
+		}
+
+		const message = this[_replica].edit(edit);
+		this[_send]?.(message);
+		return message;
+	}
+
+	/**
+	 * Takes a message from another copy of the document. Returns whether the
+	 * value changed.
+	 *
+	 * The selection moves with the text around it, instead of jumping to the
+	 * remote change, and the local history keeps its place.
+	 */
+	receive(message: ReplicaMessage): boolean {
+		if (!this[_replica]) {
+			throw new Error("EditableState needs a site to receive messages");
+		}
+
+		const edit = this[_replica].receive(message);
+		if (!edit) {
+			return false;
+		}
+
+		// Local edits on either side of a remote edit are not grouped.
+		this[_history].checkpoint();
+		this[_value] = this[_replica].value;
+		this[_keyer].transform(edit);
+		if (this[_selection]) {
+			this[_selection] = mapSelection(this[_selection], edit);
+		}
+		this[_source] = "remote";
+		return true;
 	}
 
 	setValue(
@@ -105,6 +245,12 @@ export class EditableState {
 	}
 
 	undo(): boolean {
+		if (this[_replica]) {
+			return this[_revert](
+				() => this[_history].undo() && this[_history].redoStack.at(-1),
+			);
+		}
+
 		const edit = this[_history].undo();
 		if (!edit) return false;
 		this.applyEdit(edit, "history");
@@ -112,10 +258,39 @@ export class EditableState {
 	}
 
 	redo(): boolean {
+		if (this[_replica]) {
+			return this[_revert](
+				() => this[_history].redo() && this[_history].undoStack.at(-1),
+			);
+		}
+
 		const edit = this[_history].redo();
 		if (!edit) return false;
 		this.applyEdit(edit, "history");
 		return true;
+	}
+
+	/**
+	 * Undoes or redoes the next group in the history with the replica, which
+	 * leaves everyone else's edits in place. Skips groups which have nothing
+	 * left to revert, such as text which someone else has since deleted.
+	 */
+	[_revert](next: () => Edit | false | undefined): boolean {
+		for (let group = next(); group; group = next()) {
+			const ids = this[_reverts].get(group);
+			const edit = ids && this[_replica]!.revert(ids);
+			if (edit) {
+				const message = this[_publish](edit)!;
+				this[_reverts].set(group, [message.id]);
+				this[_value] = this[_replica]!.value;
+				this[_keyer].transform(edit);
+				this[_selection] = selectionRangeFromEdit(edit);
+				this[_source] = "history";
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	canUndo(): boolean {
@@ -130,7 +305,16 @@ export class EditableState {
 		this[_history].checkpoint();
 	}
 
+	/**
+	 * Starts over with a new value and an empty history. With a site, this
+	 * also starts a new replica, so every copy of the document must reset to
+	 * the same value.
+	 */
 	reset(value = ""): void {
+		if (this[_replica]) {
+			this[_replica] = new Replica(this[_replica].site, value);
+		}
+
 		this[_value] = value;
 		this[_history] = new EditHistory();
 		this[_keyer] = new Keyer();
