@@ -176,6 +176,7 @@ function simulate(
 	nSteps: number,
 	editChance: number,
 	relay: boolean,
+	revertChance = 0,
 ): string | null {
 	let nextChar = 0x4e00;
 	const fresh = (n: number) => {
@@ -196,6 +197,7 @@ function simulate(
 	// Relay queues: what each client has yet to send up, and yet to receive.
 	const up: Array<Array<ReplicaMessage>> = replicas.map(() => []);
 	const down: Array<Array<ReplicaMessage>> = replicas.map(() => []);
+	let reverted = false;
 
 	const integrated = (replica: Replica) =>
 		new Set(messages.filter((m) => replica.has(m.id)).map((m) => refId(m.id)));
@@ -229,7 +231,20 @@ function simulate(
 		const replica = replicas[index];
 		if (rnd() < editChance) {
 			const text = replica.value;
-			const edit = randomEdit(text, fresh);
+			let edit: Edit | null;
+			const own = messages.filter((m) => m.id[1] === replica.site);
+			if (own.length && rnd() < revertChance) {
+				// Undo one or two of this replica's own edits.
+				const ids = [own[ri(own.length)].id, own[ri(own.length)].id];
+				edit = replica.revert(ids.slice(0, 1 + ri(2)));
+				if (replica.value !== text) {
+					return "revert changed the document";
+				}
+				// Restored characters repeat ones which were deleted.
+				reverted = true;
+			} else {
+				edit = randomEdit(text, fresh);
+			}
 			if (!edit) continue;
 			for (const op of edit.operations()) {
 				if (op.type === "insert") for (const c of op.value) inserted.add(c);
@@ -300,9 +315,10 @@ function simulate(
 	const chars = new Set(final);
 	const expected = Array.from(inserted).filter((c) => !deleted.has(c));
 	if (
-		chars.size !== final.length ||
+		!reverted &&
+		(chars.size !== final.length ||
 		chars.size !== expected.length ||
-		!expected.every((c) => chars.has(c))
+			!expected.every((c) => chars.has(c)))
 	) {
 		return "the final document has the wrong characters";
 	}
@@ -316,10 +332,11 @@ function runs(
 	nSteps: number,
 	editChance: number,
 	relay = false,
+	revertChance = 0,
 ) {
 	seed = 1;
 	for (let r = 0; r < count; r++) {
-		const problem = simulate(nReplicas, nSteps, editChance, relay);
+		const problem = simulate(nReplicas, nSteps, editChance, relay, revertChance);
 		if (problem) Assert.unreachable(`run ${r}: ${problem}`);
 	}
 }
@@ -334,6 +351,11 @@ test("matches the reference: five replicas, heavy concurrency", () => {
 
 test("matches the reference: three replicas, mostly in sync", () => {
 	runs(60, 3, 60, 0.1);
+});
+
+test("matches the reference: replicas which revert their own edits", () => {
+	runs(40, 3, 30, 0.5, false, 0.3);
+	runs(30, 4, 40, 0.4, true, 0.3);
 });
 
 test("matches the reference: clients around a relaying server", () => {
@@ -461,6 +483,146 @@ test("surrogate pairs stay whole when one is replaced and deleted", () => {
 	b.receive(fromA);
 	Assert.is(a.value, "😁");
 	Assert.is(b.value, "😁");
+});
+
+// --- selective undo ---
+
+/**
+ * Two replicas, with a helper which makes a local edit and queues its
+ * message, and one which delivers everything queued in both directions.
+ */
+function connected(value: string) {
+	const a = new Replica("a", value);
+	const b = new Replica("b", value);
+	const outbox = new Map<Replica, Array<ReplicaMessage>>([
+		[a, []],
+		[b, []],
+	]);
+	return {
+		a,
+		b,
+		edit(replica: Replica, edit: Edit | null): ReplicaMessage {
+			Assert.ok(edit, "expected an edit");
+			const message = replica.edit(edit!);
+			outbox.get(replica)!.push(message);
+			return message;
+		},
+		sync() {
+			for (const message of outbox.get(a)!.splice(0)) b.receive(message);
+			for (const message of outbox.get(b)!.splice(0)) a.receive(message);
+		},
+	};
+}
+
+test("revert undoes an insertion after a remote edit before it", () => {
+	const {a, b, sync, edit} = connected("hello");
+	const typed = edit(a, new Edit([5, "", " world", 5]));
+	sync();
+	edit(b, new Edit([0, "", ">> ", 11]));
+	sync();
+	Assert.is(a.value, ">> hello world");
+	edit(a, a.revert([typed.id]));
+	sync();
+	Assert.is(a.value, ">> hello");
+	Assert.is(b.value, ">> hello");
+});
+
+test("revert restores deleted text where it was", () => {
+	const {a, b, sync, edit} = connected("abcdef");
+	const removed = edit(a, new Edit([2, "cd", "", 6]));
+	sync();
+	edit(b, new Edit([0, "", "X", 4, "", "Y", 4]));
+	sync();
+	Assert.is(a.value, "XabefY");
+	edit(a, a.revert([removed.id]));
+	sync();
+	Assert.is(a.value, "XabcdefY");
+	Assert.is(b.value, "XabcdefY");
+});
+
+test("revert does not restore text which another edit also deleted", () => {
+	const {a, b, sync, edit} = connected("abcdef");
+	const removed = edit(a, new Edit([2, "cd", "", 6]));
+	edit(b, new Edit([1, "bc", "", 6]));
+	sync();
+	Assert.is(a.value, "aef");
+	edit(a, a.revert([removed.id]));
+	sync();
+	Assert.is(a.value, "adef");
+	Assert.is(b.value, "adef");
+});
+
+test("revert leaves text which others typed inside a deleted range", () => {
+	const {a, b, sync, edit} = connected("abcd");
+	const typed = edit(a, new Edit([2, "", "XYZ", 4]));
+	sync();
+	edit(b, new Edit([3, "", "-", 7]));
+	sync();
+	Assert.is(a.value, "abX-YZcd");
+	edit(a, a.revert([typed.id]));
+	sync();
+	Assert.is(a.value, "ab-cd");
+	Assert.is(b.value, "ab-cd");
+});
+
+test("revert of several edits takes back text which one typed and another deleted", () => {
+	const {a, edit} = connected("xy");
+	const first = edit(a, new Edit([1, "", "ab", 2]));
+	const second = edit(a, new Edit([1, "a", "", 4]));
+	Assert.is(a.value, "xby");
+	edit(a, a.revert([first.id, second.id]));
+	Assert.is(a.value, "xy");
+});
+
+test("revert of the revert redoes, and so on", () => {
+	const {a, b, sync, edit} = connected("hello");
+	const typed = edit(a, new Edit([5, "", " world", 5]));
+	edit(b, new Edit([0, "h", "H", 5]));
+	sync();
+	const undo = edit(a, a.revert([typed.id]));
+	sync();
+	Assert.is(b.value, "Hello");
+	const redo = edit(a, a.revert([undo.id]));
+	sync();
+	Assert.is(b.value, "Hello world");
+	edit(a, a.revert([redo.id]));
+	sync();
+	Assert.is(a.value, "Hello");
+	Assert.is(b.value, "Hello");
+});
+
+test("revert returns null when there is nothing left to undo", () => {
+	const {a, b, sync, edit} = connected("abc");
+	const typed = edit(a, new Edit([3, "", "d", 3]));
+	sync();
+	edit(b, new Edit([3, "d", "", 4]));
+	sync();
+	Assert.is(a.revert([typed.id]), null);
+	Assert.is(a.revert([[99, "z"]]), null);
+});
+
+test("revert of the latest edit with nothing concurrent is its inverse", () => {
+	seed = 5;
+	let next = 0x4e00;
+	const fresh = (n: number) => {
+		let t = "";
+		for (let i = 0; i < n; i++) t += String.fromCharCode(next++);
+		return t;
+	};
+	for (let r = 0; r < 300; r++) {
+		const replica = new Replica("a", fresh(ri(5)));
+		let last: ReplicaMessage | null = null;
+		let before = replica.value;
+		for (let i = 0; i < 4; i++) {
+			const edit = randomEdit(replica.value, fresh);
+			if (!edit) continue;
+			before = replica.value;
+			last = replica.edit(edit);
+		}
+		if (!last) continue;
+		const undo = replica.revert([last.id]);
+		Assert.is(undo ? undo.apply(replica.value) : replica.value, before);
+	}
 });
 
 // --- two people typing at the same place ---

@@ -30,6 +30,21 @@ interface Entry {
 	applied: Edit;
 }
 
+interface Replayed {
+	entry: Entry;
+	/** The characters this edit inserted, in the union string. */
+	ins: S.Subseq;
+	/** The characters this edit deleted, in the union string. */
+	del: S.Subseq;
+}
+
+interface Rebuilt {
+	union: string;
+	/** The characters of the union string which are not in the document. */
+	hidden: S.Subseq;
+	replayed: Array<Replayed>;
+}
+
 function keyOf(id: ReplicaId): string {
 	return id[0] + "@" + id[1];
 }
@@ -165,6 +180,68 @@ export class Replica {
 		return change;
 	}
 
+	/**
+	 * Computes an edit which undoes the given edits in the current document,
+	 * leaving every other edit in place. It does not change the document:
+	 * pass the result to `edit()` to apply it and send it.
+	 *
+	 * Characters which the given edits inserted, and which are still there,
+	 * are deleted. Characters which they deleted are inserted again where
+	 * they were, unless another edit deleted them too, or the given edits had
+	 * inserted them in the first place.
+	 *
+	 * Returns null if there is nothing left to undo. To redo, revert the edit
+	 * which did the undoing.
+	 */
+	revert(ids: Array<ReplicaId>): Edit | null {
+		const keys = new Set(ids.map(keyOf));
+		let first = this.#log.length;
+		for (let i = 0; i < this.#log.length; i++) {
+			if (keys.has(this.#log[i].key)) {
+				first = i;
+				break;
+			}
+		}
+
+		if (first === this.#log.length) {
+			return null;
+		}
+
+		const {union, hidden, replayed} = this.#rebuild(
+			this.#checkpointBefore(first),
+		);
+		let ins = none(union.length);
+		let del = none(union.length);
+		let deletedByOthers = none(union.length);
+		for (const {entry, ins: entryIns, del: entryDel} of replayed) {
+			if (keys.has(entry.key)) {
+				ins = S.union(ins, entryIns);
+				del = S.union(del, entryDel);
+			} else {
+				deletedByOthers = S.union(deletedByOthers, entryDel);
+			}
+		}
+
+		const removing = S.difference(ins, hidden);
+		const restoring = S.difference(S.difference(del, ins), deletedByOthers);
+		if (
+			!S.measure(removing).includedLength &&
+			!S.measure(restoring).includedLength
+		) {
+			return null;
+		}
+
+		// Against the current document, with the restored characters treated
+		// as insertions.
+		const stillHidden = S.difference(hidden, restoring);
+		return synthesize(
+			S.shrink(restoring, stillHidden),
+			pick(union, restoring, true),
+			S.shrink(removing, hidden),
+			pick(union, removing, true),
+		);
+	}
+
 	#integrate(message: ReplicaMessage): Edit {
 		const {id, parents} = message;
 		const seen = new Map<string, number>();
@@ -235,12 +312,23 @@ export class Replica {
 		return true;
 	}
 
-	#replay(position: number, added: Entry): Edit {
+	/** The latest log position at or before `position` which is a checkpoint. */
+	#checkpointBefore(position: number): number {
 		let k = position;
 		while (!this.#isCheckpoint(k)) {
 			k--;
 		}
 
+		return k;
+	}
+
+	/**
+	 * Rebuilds the union string for the log from position `k`, which must be
+	 * a checkpoint, and records how each edit after it was last applied.
+	 * `added`, if given, is an entry which is in the log but not yet in the
+	 * document.
+	 */
+	#rebuild(k: number, added?: Entry): Rebuilt {
 		const window = this.#log.slice(k);
 
 		// Rewind the document to the checkpoint.
@@ -255,7 +343,7 @@ export class Replica {
 		// checkpoint, because every edit in the window has seen everything
 		// before it.
 		let hidden = none(union.length);
-		const replayed: Array<{entry: Entry; ins: S.Subseq; del: S.Subseq}> = [];
+		const replayed: Array<Replayed> = [];
 		for (const entry of window) {
 			// Split the union string by what this edit's author could see:
 			// characters from edits it had not seen, and characters which
@@ -305,6 +393,14 @@ export class Replica {
 			replayed.push({entry, ins, del: S.expand(del, ins)});
 		}
 
+		return {union, hidden, replayed};
+	}
+
+	#replay(position: number, added: Entry): Edit {
+		const {union, hidden, replayed} = this.#rebuild(
+			this.#checkpointBefore(position),
+			added,
+		);
 		this.#value = pick(union, hidden, false);
 
 		// The change to this replica's document is what the added edit
