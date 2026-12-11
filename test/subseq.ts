@@ -81,6 +81,22 @@ test("expand and shrink", () => {
 	Assert.equal(Subseq.shrink(expanded, t), s);
 });
 
+test("segments", () => {
+	Assert.equal(Subseq.segments([]), []);
+	Assert.equal(Subseq.segments([3]), [[3, false]]);
+	Assert.equal(Subseq.segments([0, 3]), [[3, true]]);
+	Assert.equal(Subseq.segments([1, 2, 3]), [
+		[1, false],
+		[2, true],
+		[3, false],
+	]);
+	Assert.equal(Subseq.segments([0, 2, 3, 1]), [
+		[2, true],
+		[3, false],
+		[1, true],
+	]);
+});
+
 test("expand and align simple", () => {
 	const s = [4, 3];
 	const t = [2, 2, 5];

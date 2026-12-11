@@ -62,7 +62,7 @@ function none(length: number): S.Subseq {
 function pick(text: string, subseq: S.Subseq, included: boolean): string {
 	let result = "";
 	let i = 0;
-	for (const [length, isIncluded] of S.align(subseq, subseq)) {
+	for (const [length, isIncluded] of S.segments(subseq)) {
 		if (isIncluded === included) {
 			result += text.slice(i, i + length);
 		}

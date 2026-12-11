@@ -45,7 +45,7 @@ const refId = (id: ReplicaId) => String(id[0]).padStart(6, "0") + "." + id[1];
 function pick(text: string, subseq: S.Subseq, included: boolean): string {
 	let result = "";
 	let i = 0;
-	for (const [length, isIncluded] of S.align(subseq, subseq)) {
+	for (const [length, isIncluded] of S.segments(subseq)) {
 		if (isIncluded === included) result += text.slice(i, i + length);
 		i += length;
 	}

@@ -124,6 +124,21 @@ export function complement(subseq: Subseq): Subseq {
 	return subseq[0] === 0 ? subseq.slice(1) : [0, ...subseq];
 }
 
+/**
+ * The segments of a subseq as [length, included] pairs, in order. Unlike
+ * the subseq itself, this never starts with an empty excluded segment.
+ */
+export function segments(subseq: Subseq): Array<[number, boolean]> {
+	const result: Array<[number, boolean]> = [];
+	for (let i = 0; i < subseq.length; i++) {
+		if (subseq[i]) {
+			result.push([subseq[i], i % 2 === 1]);
+		}
+	}
+
+	return result;
+}
+
 export function align(
 	subseq1: Subseq,
 	subseq2: Subseq,
