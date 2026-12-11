@@ -109,6 +109,10 @@ strings.
 - `apply(text): string` — Apply the edit to a string.
 - `invert(): Edit` — Return the inverse edit (for undo).
 - `compose(that): Edit` — Compose two sequential edits into one.
+- `transform(that): [Edit, Edit]` — Transform two concurrent edits so that each
+  can be applied after the other. When both insert at the same position, the
+  insertion from `this` goes first. Text inserted inside a range which the
+  other edit deletes is kept.
 - `normalize(): Edit` — Normalize the edit (remove no-ops).
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`

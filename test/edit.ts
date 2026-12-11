@@ -660,34 +660,34 @@ test("normalize + transform: prepend doesn't protect base from deletion", () => 
 });
 
 test("normalize + transform: interior insert doesn't protect surrounding text", () => {
-	// Normalized: retain "ab", insert "-", retain "cd" -- insert at 2 is
-	// interior to right's deletion [1,3), so "-" is canceled
+	// Normalized: retain "ab", insert "-", retain "cd" -- right's deletion
+	// [1,3) removes "b" and "c" around the insert, and "-" survives
 	// Raw: replace "bc" with "b-c" -- claims ownership of "b" and "c"
 	const base = "abcd";
 	const right = new Edit([1, "bc", "", 4]);
 
 	const leftNorm = Edit.diff(base, "ab-cd");
 	const [_lPn, rPn] = leftNorm.transform(right);
-	Assert.is(rPn.apply(leftNorm.apply(base)), "ad");
+	Assert.is(rPn.apply(leftNorm.apply(base)), "a-d");
 
 	const leftRaw = new Edit([1, "bc", "b-c", 4]);
 	const [_lPr, rPr] = leftRaw.transform(right);
 	Assert.is(rPr.apply(leftRaw.apply(base)), "ab-cd");
 });
 
-test("transform canceled: insert interior to deletion is canceled", () => {
+test("transform interior: insert interior to deletion survives", () => {
 	// left inserts "-" at 2, right deletes "bc" at [1,3)
-	// position 2 is interior to [1,3) -- canceled
+	// position 2 is interior to [1,3) -- the insert is kept
 	const base = "abcd";
 	const left = new Edit([2, "", "-", 4]);
 	const right = new Edit([1, "bc", "", 4]);
 	const [lPrime, rPrime] = left.transform(right);
 	const converged = rPrime.apply(left.apply(base));
-	Assert.is(converged, "ad");
-	Assert.is(lPrime.apply(right.apply(base)), "ad");
+	Assert.is(converged, "a-d");
+	Assert.is(lPrime.apply(right.apply(base)), "a-d");
 });
 
-test("transform canceled: insert at deletion start boundary survives", () => {
+test("transform interior: insert at deletion start boundary survives", () => {
 	// left inserts "X" at 1, right deletes "bc" at [1,3)
 	// position 1 == start of [1,3) -- not interior, survives
 	const base = "abcd";
@@ -699,7 +699,7 @@ test("transform canceled: insert at deletion start boundary survives", () => {
 	Assert.is(lPrime.apply(right.apply(base)), "aXd");
 });
 
-test("transform canceled: insert at deletion end boundary survives", () => {
+test("transform interior: insert at deletion end boundary survives", () => {
 	// left inserts "X" at 3, right deletes "bc" at [1,3)
 	// position 3 == end of [1,3) -- not interior, survives
 	const base = "abcd";
@@ -711,7 +711,7 @@ test("transform canceled: insert at deletion end boundary survives", () => {
 	Assert.is(lPrime.apply(right.apply(base)), "aXd");
 });
 
-test("transform canceled: insert at start of string survives total deletion", () => {
+test("transform interior: insert at start of string survives total deletion", () => {
 	// left inserts "X" at 0, right deletes all [0,3)
 	// position 0 is not > 0 -- not interior, survives
 	const base = "abc";
@@ -723,7 +723,7 @@ test("transform canceled: insert at start of string survives total deletion", ()
 	Assert.is(lPrime.apply(right.apply(base)), "X");
 });
 
-test("transform canceled: insert at end of string survives total deletion", () => {
+test("transform interior: insert at end of string survives total deletion", () => {
 	// left inserts "X" at 3, right deletes all [0,3)
 	// position 3 == baseLength -- not interior, survives
 	const base = "abc";
@@ -735,19 +735,20 @@ test("transform canceled: insert at end of string survives total deletion", () =
 	Assert.is(lPrime.apply(right.apply(base)), "X");
 });
 
-test("transform canceled: both sides have canceled inserts", () => {
-	// left: delete [0,3), insert "X" at 4 (canceled by right's [3,6))
-	// right: delete [3,6), insert "Y" at 2 (canceled by left's [0,3))
+test("transform interior: both sides have interior inserts", () => {
+	// left: delete [0,3), insert "X" at 4 (interior to right's [3,6))
+	// right: delete [3,6), insert "Y" at 2 (interior to left's [0,3))
+	// both inserts are kept
 	const base = "abcdef";
 	const left = new Edit([0, "abc", "", 4, "", "X", 6]);
 	const right = new Edit([2, "", "Y", 3, "def", "", 6]);
 	const [lPrime, rPrime] = left.transform(right);
 	const converged = rPrime.apply(left.apply(base));
-	Assert.is(converged, "");
-	Assert.is(lPrime.apply(right.apply(base)), "");
+	Assert.is(converged, "YX");
+	Assert.is(lPrime.apply(right.apply(base)), "YX");
 });
 
-test("transform canceled: no canceled inserts gives identical behavior", () => {
+test("transform interior: boundary inserts survive", () => {
 	const base = "abcdef";
 	const left = new Edit([0, "", "X", 3, "def", "", 6]);
 	const right = new Edit([3, "", "Y", 6]);
@@ -824,6 +825,21 @@ test("transform keeps surrogate pairs whole when one is replaced twice", () => {
 	const result = a1.apply(b.apply(base));
 	Assert.is(result, b1.apply(a.apply(base)));
 	Assert.is(result, "😁😂");
+});
+
+test("transform interior: result does not depend on how a deletion is grouped", () => {
+	// right deletes "bc" either as one edit or as "b" then "c". Either way
+	// the "X" which left typed between them survives.
+	const base = "abcd";
+	const left = new Edit([2, "", "X", 4]);
+	const right1 = new Edit([1, "b", "", 4]);
+	const right2 = new Edit([1, "c", "", 3]);
+	const right = right1.compose(right2);
+	const [whole] = left.transform(right);
+	const [left1] = left.transform(right1);
+	const [left2] = left1.transform(right2);
+	Assert.is(whole.apply(right.apply(base)), "aXd");
+	Assert.is(left2.apply(right2.apply(right1.apply(base))), "aXd");
 });
 
 test.run();
