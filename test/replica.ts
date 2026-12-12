@@ -137,7 +137,10 @@ function createReference(base: string, ops: Map<string, Op>) {
 
 // --- the simulation ---
 
-/** A random edit of `text` which inserts characters never used before. */
+/**
+ * A random edit of `text` which inserts characters never used before. Some
+ * change nothing, which replicas must handle like any other edit.
+ */
 function randomEdit(text: string, fresh: (n: number) => string): Edit | null {
 	const builder = Edit.builder(text);
 	let rem = text.length;
@@ -159,7 +162,19 @@ function randomEdit(text: string, fresh: (n: number) => string): Edit | null {
 			rem -= n;
 		}
 	}
-	return changed ? builder.build() : null;
+	return changed || rnd() < 0.3 ? builder.build() : null;
+}
+
+/**
+ * Whether an edit applies to `text`: it is for a text of that length, and
+ * the text it records as deleted is what is there. Inverting the edit puts
+ * back its record of the deleted text, so it only returns `text` if so.
+ */
+function applies(edit: Edit, text: string): boolean {
+	return (
+		edit.parts[edit.parts.length - 1] === text.length &&
+		edit.invert().apply(edit.apply(text)) === text
+	);
 }
 
 /**
@@ -215,7 +230,11 @@ function simulate(
 		const size = replica.size;
 		// Through JSON, as a transport would send it.
 		const change = replica.receive(JSON.parse(JSON.stringify(message)));
-		if (change ? change.apply(before) !== replica.value : before !== replica.value) {
+		if (
+			change
+				? !applies(change, before) || change.apply(before) !== replica.value
+				: before !== replica.value
+		) {
 			return `receive at site ${replica.site} returned an edit which does not match the change`;
 		}
 		if (relay && replica === replicas[0] && replica.size > size) {
@@ -233,12 +252,17 @@ function simulate(
 			const text = replica.value;
 			let edit: Edit | null;
 			const own = messages.filter((m) => m.id[1] === replica.site);
-			if (own.length && rnd() < revertChance) {
-				// Undo one or two of this replica's own edits.
-				const ids = [own[ri(own.length)].id, own[ri(own.length)].id];
+			if (messages.length && rnd() < revertChance) {
+				// Undo one or two edits: usually this replica's own, but any edit
+				// can be reverted, including ones this replica has not seen.
+				const from = own.length && rnd() < 0.7 ? own : messages;
+				const ids = [from[ri(from.length)].id, from[ri(from.length)].id];
 				edit = replica.revert(ids.slice(0, 1 + ri(2)));
 				if (replica.value !== text) {
 					return "revert changed the document";
+				}
+				if (edit && !applies(edit, text)) {
+					return "revert returned an edit which does not apply";
 				}
 				// Restored characters repeat ones which were deleted.
 				reverted = true;

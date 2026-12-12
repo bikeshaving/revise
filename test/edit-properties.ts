@@ -1,7 +1,7 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 import fc from "fast-check";
-import {Edit} from "../src/edit";
+import {Edit, factor, synthesize} from "../src/edit";
 
 const test = suite("Edit properties");
 
@@ -564,6 +564,19 @@ test("normalize + diff: diff always produces normalized output", () => {
 });
 
 // --- operations / builder roundtrip ---
+
+test("factor and synthesize: synthesizing what factor gives back is the same edit", () => {
+	fc.assert(
+		fc.property(
+			fc.string({maxLength: 20}).chain((base) => arbitraryEdit(base)),
+			(edit) => {
+				Assert.equal(synthesize(...factor(edit)).parts, edit.parts);
+				const normalized = edit.normalize();
+				Assert.equal(synthesize(...factor(normalized)).parts, normalized.parts);
+			},
+		),
+	);
+});
 
 test("operations: rebuild from operations matches apply", () => {
 	fc.assert(
