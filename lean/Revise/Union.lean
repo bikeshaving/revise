@@ -187,7 +187,7 @@ theorem lift_text {v : View} {id : Nat} (hv : v id = false) :
         by_cases h : visible v x = true
         · simp [h, apply]
         · simp only [Bool.not_eq_true] at h
-          simp only [lift_nil_cons, h, text_cons, Bool.false_eq_true, if_false]
+          simp only [lift_nil_cons, h, text_cons, Bool.false_eq_true, ite_false]
           rw [← this]
           cases lift v id [] u <;> simp [hvis, h]
     · rcases u with _ | ⟨x, u⟩
@@ -196,13 +196,13 @@ theorem lift_text {v : View} {id : Nat} (hv : v id = false) :
         have hvis := visible_add_of_fresh (v := v) hx.1 hx.2
         by_cases h : visible v x = true
         · have := ih e u (by simp at hn; omega) hfu
-          simp only [lift_retain_cons, h, if_true, text_cons, apply_retain_cons]
+          simp only [lift_retain_cons, h, ite_true, text_cons, apply_retain_cons]
           rw [← this]
           cases lift v id e u <;> simp [hvis, h]
         · have := ih (.retain :: e) u (by simp at hn ⊢; omega) hfu
           simp only [Bool.not_eq_true] at h
           simp only [lift_retain_cons, h, text_cons]
-          simp only [Bool.false_eq_true, if_false] at this ⊢
+          simp only [Bool.false_eq_true, ite_false] at this ⊢
           rw [← this]
           cases lift v id (.retain :: e) u <;> simp [hvis, h]
     · rcases u with _ | ⟨x, u⟩
@@ -211,10 +211,10 @@ theorem lift_text {v : View} {id : Nat} (hv : v id = false) :
         have hvis := visible_add_of_fresh (v := v) hx.1 hx.2
         by_cases h : visible v x = true
         · have := ih e u (by simp at hn; omega) hfu
-          simp only [lift_delete_cons, h, if_true, text_cons, apply_delete_cons]
+          simp only [lift_delete_cons, h, ite_true, text_cons, apply_delete_cons]
           by_cases hc : x.c = d
           · subst hc
-            simp only [if_true]
+            simp only [ite_true]
             rw [← this]
             cases lift v id e u <;> simp [visible_deleted]
           · have hc' : ¬ d = x.c := fun h' => hc h'.symm
@@ -222,7 +222,7 @@ theorem lift_text {v : View} {id : Nat} (hv : v id = false) :
         · have := ih (.delete d :: e) u (by simp at hn ⊢; omega) hfu
           simp only [Bool.not_eq_true] at h
           simp only [lift_delete_cons, h, text_cons]
-          simp only [Bool.false_eq_true, if_false] at this ⊢
+          simp only [Bool.false_eq_true, ite_false] at this ⊢
           rw [← this]
           cases lift v id (.delete d :: e) u <;> simp [hvis, h]
     · have := ih e u (by simp at hn; omega) hf
