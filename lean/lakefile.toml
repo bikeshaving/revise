@@ -1,0 +1,6 @@
+name = "revise"
+defaultTargets = ["Revise"]
+
+[[lean_lib]]
+name = "Revise"
+
