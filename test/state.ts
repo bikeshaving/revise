@@ -2,7 +2,8 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {Edit} from "../src/edit.js";
-import {EditableState, selectionRangeFromEdit} from "../src/state.js";
+import {EditableState, mapSelection, selectionRangeFromEdit} from "../src/state.js";
+import type {ReplicaMessage} from "../src/state.js";
 
 /****************************************/
 /*** selectionRangeFromEdit tests     ***/
@@ -311,3 +312,197 @@ stateTest("reset defaults to empty string", () => {
 });
 
 stateTest.run();
+
+/*** EditableState with collaboration ***/
+
+const collabTest = suite("EditableState collaboration");
+
+/** Copies of a document which deliver messages when told to. */
+function network(value: string, sites: Array<string>) {
+	const queues = new Map<string, Array<ReplicaMessage>>();
+	const states = sites.map((site) => {
+		queues.set(site, []);
+		return new EditableState({
+			value,
+			site,
+			send: (message) => {
+				for (const other of sites) {
+					if (other !== site) queues.get(other)!.push(message);
+				}
+			},
+		});
+	});
+	return {
+		states,
+		/** Delivers everything queued for one site, or for all of them. */
+		sync(index?: number) {
+			for (let i = 0; i < states.length; i++) {
+				if (index === undefined || index === i) {
+					for (const message of queues.get(sites[i])!.splice(0)) {
+						states[i].receive(message);
+					}
+				}
+			}
+		},
+	};
+}
+
+collabTest("without a site, receive throws", () => {
+	const state = new EditableState({value: "a"});
+	Assert.throws(() => state.receive({id: [1, "x"], parents: [], edit: [1]}));
+	Assert.is(state.replica, undefined);
+});
+
+collabTest("local edits are sent and remote edits are applied", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	b.applyEdit(new Edit([0, "h", "H", 5]));
+	sync();
+	Assert.is(a.value, "Hello world");
+	Assert.is(b.value, "Hello world");
+	Assert.is(b.source, "remote");
+});
+
+collabTest("a remote edit moves the selection instead of replacing it", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	sync();
+	Assert.equal(a.selection, {start: 5, end: 11, direction: "none"});
+	b.applyEdit(new Edit([0, "", ">> ", 11]));
+	sync();
+	Assert.is(a.value, ">> hello world");
+	Assert.equal(a.selection, {start: 8, end: 14, direction: "none"});
+});
+
+collabTest("remote text typed at a caret goes after it", () => {
+	const {states, sync} = network("ab", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([1, "", "x", 2]));
+	Assert.equal(a.selection, {start: 1, end: 2, direction: "none"});
+	sync();
+	// Collapse the caret after the "x", then b types right there.
+	a.applyEdit(new Edit([2, "", "", 3]));
+	b.applyEdit(new Edit([2, "", "y", 3]));
+	sync();
+	Assert.is(a.value, "axyb");
+	Assert.equal(mapSelection({start: 2, end: 2, direction: "none"}, new Edit([2, "", "y", 3])), {
+		start: 2,
+		end: 2,
+		direction: "none",
+	});
+});
+
+collabTest("mapSelection keeps remote text at either end outside a range", () => {
+	const range = {start: 1, end: 3, direction: "forward" as const};
+	Assert.equal(mapSelection(range, new Edit([1, "", "X", 4])), {start: 2, end: 4, direction: "forward"});
+	Assert.equal(mapSelection(range, new Edit([3, "", "X", 4])), {start: 1, end: 3, direction: "forward"});
+	Assert.equal(mapSelection(range, new Edit([2, "", "X", 4])), {start: 1, end: 4, direction: "forward"});
+	Assert.equal(mapSelection(range, new Edit([0, "abcd", "", 4])), {start: 0, end: 0, direction: "forward"});
+	Assert.equal(mapSelection(range, new Edit([2, "cd", "", 4])), {start: 1, end: 2, direction: "forward"});
+});
+
+collabTest("undo after a remote edit takes back only the local edit", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	sync();
+	b.applyEdit(new Edit([0, "", ">> ", 11]));
+	sync();
+	Assert.ok(a.undo());
+	Assert.is(a.value, ">> hello");
+	Assert.equal(a.selection, {start: 8, end: 8, direction: "none"});
+	sync();
+	Assert.is(b.value, ">> hello");
+	Assert.ok(a.redo());
+	sync();
+	Assert.is(a.value, ">> hello world");
+	Assert.is(b.value, ">> hello world");
+	Assert.ok(a.undo());
+	sync();
+	Assert.is(b.value, ">> hello");
+});
+
+collabTest("undo takes back a group of typing as one step", () => {
+	const {states, sync} = network("", ["a", "b"]);
+	const [a, b] = states;
+	for (const c of "abc") {
+		a.applyEdit(new Edit([a.value.length, "", c, a.value.length]));
+	}
+	sync();
+	b.applyEdit(new Edit([3, "", "!", 3]));
+	sync();
+	Assert.is(a.value, "abc!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "!");
+	Assert.not.ok(a.undo());
+});
+
+collabTest("a remote edit ends the current group of typing", () => {
+	const {states, sync} = network("", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([0, "", "a", 0]));
+	b.applyEdit(new Edit([0, "", "B", 0]));
+	sync();
+	a.applyEdit(new Edit([a.value.indexOf("a") + 1, "", "b", 2]));
+	Assert.is(a.value, "Bab");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "Ba");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "B");
+});
+
+collabTest("undo skips an edit which someone else has already taken back", () => {
+	const {states, sync} = network("abc", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([0, "", "X", 3]));
+	a.checkpoint();
+	a.applyEdit(new Edit([4, "", "Y", 4]));
+	sync();
+	b.applyEdit(new Edit([4, "Y", "", 5]));
+	sync();
+	Assert.is(a.value, "Xabc");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abc");
+});
+
+collabTest("copies which undo and redo at random converge", () => {
+	let seed = 11;
+	const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
+	const ri = (n: number) => Math.floor(rnd() * n);
+	for (let run = 0; run < 150; run++) {
+		const {states, sync} = network("abc", ["a", "b", "c"]);
+		for (let step = 0; step < 30; step++) {
+			const state = states[ri(states.length)];
+			const k = ri(6);
+			if (k < 2) {
+				const at = ri(state.value.length + 1);
+				const builder = Edit.builder(state.value).retain(at);
+				const edit =
+					ri(2) && at < state.value.length
+						? builder.delete(1).build()
+						: builder.insert("xyz"[ri(3)]).build();
+				state.applyEdit(edit);
+				if (ri(3) === 0) state.checkpoint();
+			} else if (k === 2) {
+				state.undo();
+			} else if (k === 3) {
+				state.redo();
+			} else {
+				sync(ri(states.length));
+			}
+		}
+		sync();
+		const values = states.map((state) => state.value);
+		Assert.ok(
+			values.every((value) => value === values[0]),
+			`run ${run}: ${JSON.stringify(values)}`,
+		);
+		for (const state of states) {
+			Assert.is(state.replica!.value, state.value);
+		}
+	}
+});
+
+collabTest.run();

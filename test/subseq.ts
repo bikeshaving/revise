@@ -1,6 +1,7 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
+import fc from "fast-check";
 import * as Subseq from "../src/_subseq.js";
 const test = suite("Subseq");
 
@@ -11,6 +12,11 @@ test("measure", () => {
 		excludedLength: 22,
 		includedLength: 9,
 	});
+});
+
+test("complement of empty", () => {
+	Assert.equal(Subseq.complement([]), []);
+	Assert.equal(Subseq.align(Subseq.complement([]), []), []);
 });
 
 test("union empty", () => {
@@ -79,6 +85,22 @@ test("expand and shrink", () => {
 	const expanded = [4, 4, 11, 4, 4, 1, 3];
 	Assert.equal(Subseq.expand(s, t), expanded);
 	Assert.equal(Subseq.shrink(expanded, t), s);
+});
+
+test("segments", () => {
+	Assert.equal(Subseq.segments([]), []);
+	Assert.equal(Subseq.segments([3]), [[3, false]]);
+	Assert.equal(Subseq.segments([0, 3]), [[3, true]]);
+	Assert.equal(Subseq.segments([1, 2, 3]), [
+		[1, false],
+		[2, true],
+		[3, false],
+	]);
+	Assert.equal(Subseq.segments([0, 2, 3, 1]), [
+		[2, true],
+		[3, false],
+		[1, true],
+	]);
 });
 
 test("expand and align simple", () => {
@@ -403,6 +425,139 @@ test("mask: multiple inclusion runs", () => {
 	Assert.equal(
 		Subseq.mask([2, 1, 3, 1, 2], [1, 2, 2, 2, 1]),
 		[2, 1, 6],
+	);
+});
+
+// --- properties ---
+//
+// A subseq stands for one boolean per element: whether it is included. Each
+// function is checked against the same operation on those lists, and every
+// result must be well-formed, so that equal lists always give equal subseqs.
+
+function bits(subseq: Subseq.Subseq): Array<boolean> {
+	const result: Array<boolean> = [];
+	for (let i = 0; i < subseq.length; i++) {
+		for (let j = 0; j < subseq[i]; j++) result.push(i % 2 === 1);
+	}
+	return result;
+}
+
+function fromBits(bits: Array<boolean>): Subseq.Subseq {
+	const subseq: Subseq.Subseq = [];
+	for (const b of bits) Subseq.pushSegment(subseq, 1, b);
+	return subseq;
+}
+
+/** Only the first run may be empty, and only if there is a second. */
+function wellFormed(subseq: Subseq.Subseq): boolean {
+	return subseq.every((n, i) => n > 0 || (i === 0 && subseq.length > 1));
+}
+
+function check(subseq: Subseq.Subseq, expected: Array<boolean>) {
+	Assert.equal(bits(subseq), expected);
+	Assert.ok(wellFormed(subseq), `not well-formed: [${subseq}]`);
+}
+
+const anyBits = fc.array(fc.boolean(), {maxLength: 24});
+const pairBits = fc.array(fc.tuple(fc.boolean(), fc.boolean()), {maxLength: 24});
+
+/** Two lists with as many trues in `into` as `of` has elements, for expand. */
+const expandBits = anyBits.chain((of) =>
+	fc
+		.array(fc.nat({max: 2}), {minLength: of.length + 1, maxLength: of.length + 1})
+		.map((gaps) => {
+			const into: Array<boolean> = [];
+			gaps.forEach((gap, i) => {
+				for (let j = 0; j < gap; j++) into.push(true);
+				if (i < of.length) into.push(false);
+			});
+			return {of, into};
+		}),
+);
+
+test("properties: pushSegment appends, and measure counts", () => {
+	fc.assert(
+		fc.property(anyBits, fc.nat({max: 4}), fc.boolean(), (b, n, included) => {
+			const subseq = fromBits(b);
+			check(subseq, b);
+			Assert.equal(Subseq.measure(subseq), {
+				length: b.length,
+				includedLength: b.filter((x) => x).length,
+				excludedLength: b.filter((x) => !x).length,
+			});
+			Subseq.pushSegment(subseq, n, included);
+			check(subseq, [...b, ...Array(n).fill(included)]);
+		}),
+	);
+});
+
+test("properties: complement, segments and align", () => {
+	fc.assert(
+		fc.property(pairBits, (pairs) => {
+			const a = fromBits(pairs.map(([x]) => x));
+			const b = fromBits(pairs.map(([, y]) => y));
+			check(Subseq.complement(a), bits(a).map((x) => !x));
+			const segments = Subseq.segments(a);
+			Assert.equal(
+				segments.flatMap(([n, x]) => Array(n).fill(x)),
+				bits(a),
+			);
+			Assert.ok(segments.every(([n], i) => n > 0 && (!i || segments[i - 1][1] !== segments[i][1])));
+			Assert.equal(
+				Subseq.align(a, b).flatMap(([n, x, y]) => Array(n).fill([x, y])),
+				pairs,
+			);
+		}),
+	);
+});
+
+test("properties: union, intersection, difference and shrink", () => {
+	fc.assert(
+		fc.property(pairBits, (pairs) => {
+			const a = fromBits(pairs.map(([x]) => x));
+			const b = fromBits(pairs.map(([, y]) => y));
+			check(Subseq.union(a, b), pairs.map(([x, y]) => x || y));
+			check(Subseq.intersection(a, b), pairs.map(([x, y]) => x && y));
+			check(Subseq.difference(a, b), pairs.map(([x, y]) => x && !y));
+			check(Subseq.shrink(a, b), pairs.filter(([, y]) => !y).map(([x]) => x));
+		}),
+	);
+});
+
+test("properties: expand puts excluded elements where the second includes", () => {
+	fc.assert(
+		fc.property(expandBits, ({of, into}) => {
+			const expected: Array<boolean> = [];
+			let i = 0;
+			for (const y of into) expected.push(y ? false : of[i++]);
+			check(Subseq.expand(fromBits(of), fromBits(into)), expected);
+			// shrink undoes expand
+			check(Subseq.shrink(Subseq.expand(fromBits(of), fromBits(into)), fromBits(into)), of);
+		}),
+	);
+});
+
+test("properties: interleave puts the first's inclusions first", () => {
+	// Two subseqs with the same excluded elements, each including runs among them.
+	const both = fc.array(
+		fc.tuple(fc.nat({max: 2}), fc.nat({max: 2})),
+		{minLength: 1, maxLength: 12},
+	);
+	fc.assert(
+		fc.property(both, (gaps) => {
+			const a: Array<boolean> = [];
+			const b: Array<boolean> = [];
+			const r1: Array<boolean> = [];
+			const r2: Array<boolean> = [];
+			gaps.forEach(([n, m], i) => {
+				for (let j = 0; j < n; j++) (a.push(true), r1.push(true), r2.push(false));
+				for (let j = 0; j < m; j++) (b.push(true), r1.push(false), r2.push(true));
+				if (i < gaps.length - 1) (a.push(false), b.push(false), r1.push(false), r2.push(false));
+			});
+			const [s1, s2] = Subseq.interleave(fromBits(a), fromBits(b));
+			check(s1, r1);
+			check(s2, r2);
+		}),
 	);
 });
 
