@@ -13,6 +13,11 @@ test("measure", () => {
 	});
 });
 
+test("complement of empty", () => {
+	Assert.equal(Subseq.complement([]), []);
+	Assert.equal(Subseq.align(Subseq.complement([]), []), []);
+});
+
 test("union empty", () => {
 	const s = [0, 4, 4];
 	const t = [8];
