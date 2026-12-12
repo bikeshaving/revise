@@ -121,6 +121,10 @@ export function fill(subseq: Subseq): Subseq {
 }
 
 export function complement(subseq: Subseq): Subseq {
+	if (!subseq.length) {
+		return [];
+	}
+
 	return subseq[0] === 0 ? subseq.slice(1) : [0, ...subseq];
 }
 

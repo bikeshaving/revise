@@ -669,4 +669,16 @@ test("KNOWN GAP: typing backward at the same place interleaves", () => {
 	Assert.is(value, "[zcybxa]");
 });
 
+test("concurrent edits which change nothing in an empty document", () => {
+	const a = new Replica("a");
+	const b = new Replica("b");
+	const m1 = a.edit(new Edit([0]));
+	const m2 = b.edit(new Edit([0]));
+	Assert.is(a.receive(m2)?.apply(""), "");
+	Assert.is(b.receive(m1)?.apply(""), "");
+	Assert.is(a.revert([m1.id]), null);
+	Assert.is(a.value, "");
+	Assert.is(b.value, "");
+});
+
 test.run();
