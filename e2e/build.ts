@@ -11,7 +11,14 @@ import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const fixtures = ["todo", "blockquote", "rerender", "core", "pending"];
+const fixtures = [
+	"todo",
+	"blockquote",
+	"rerender",
+	"core",
+	"pending",
+	"collab",
+];
 
 const result = await Bun.build({
 	entrypoints: fixtures.map((name) =>
