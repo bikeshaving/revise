@@ -266,6 +266,9 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 - `receive(message): boolean` — Apply an edit from another copy. Returns
   whether the value changed. The selection moves with the text around it
   instead of jumping to the remote change.
+- `select(selection)` — Record where the selection is, so that remote edits
+  move it from there. `Editable` from `@b9g/crankeditable` does this for
+  you; call it yourself if you render the document another way.
 - `undo()` and `redo()` are selective: they take back this copy's own edits
   where that text is now, and leave everyone else's edits in place. A group
   with nothing left to undo, such as text someone else has since deleted, is
