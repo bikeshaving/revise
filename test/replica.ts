@@ -874,6 +874,60 @@ test("a replica which joins from a snapshot takes part like any other", () => {
 	Assert.is(c.value, "Hello world!");
 });
 
+test("a site which falls far behind catches up", () => {
+	// Folding treats a site which is far behind as having seen everything;
+	// when its edits arrive, the replica rebuilds from a checkpoint.
+	seed = 11;
+	let next = 0x4e00;
+	const fresh = (n: number) => {
+		let t = "";
+		for (let i = 0; i < n; i++) t += String.fromCharCode(next++);
+		return t;
+	};
+	const start = fresh(5);
+	const replicas = ["a", "b", "c"].map((site) => new Replica(site, start));
+	const inserted = new Set<string>();
+	const deleted = new Set<string>();
+	const fromC: ReplicaMessage[] = [];
+	const toC: ReplicaMessage[] = [];
+	for (let step = 0; step < 400; step++) {
+		const [a, b, c] = replicas;
+		const typist = step % 2 ? a : b;
+		const edit = randomEdit(typist.value, fresh);
+		if (edit) {
+			for (const op of edit.operations()) {
+				if (op.type === "insert") for (const ch of op.value) inserted.add(ch);
+				if (op.type === "delete") for (const ch of op.value) deleted.add(ch);
+			}
+			const message = typist.edit(edit);
+			(typist === a ? b : a).receive(message);
+			toC.push(message);
+		}
+		if (step % 40 === 0) {
+			const edit = randomEdit(c.value, fresh);
+			if (edit) {
+				for (const op of edit.operations()) {
+					if (op.type === "insert") for (const ch of op.value) inserted.add(ch);
+					if (op.type === "delete") for (const ch of op.value) deleted.add(ch);
+				}
+				fromC.push(c.edit(edit));
+			}
+		}
+	}
+	const [a, b, c] = replicas;
+	for (const message of fromC.slice().reverse()) {
+		a.receive(message);
+		b.receive(message);
+	}
+	for (const message of toC.slice().reverse()) c.receive(message);
+	Assert.is(a.value, b.value);
+	Assert.is(c.value, a.value);
+	const chars = new Set(a.value);
+	const expected = Array.from(inserted).filter((ch) => !deleted.has(ch));
+	Assert.ok(expected.every((ch) => chars.has(ch)), "a character was lost");
+	Assert.is(a.value.length - 5 <= expected.length, true);
+});
+
 test("concurrent edits which change nothing in an empty document", () => {
 	const a = new Replica("a");
 	const b = new Replica("b");
