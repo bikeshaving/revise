@@ -322,7 +322,10 @@ stateTest.run();
 const collabTest = suite("EditableState collaboration");
 
 /** Copies of a document which deliver messages when told to. */
-function network(value: string, sites: string[]) {
+function network(
+	value: string,
+	sites: string[],
+): {states: EditableState[]; sync(index?: number): void} {
 	const queues = new Map<string, ReplicaMessage[]>();
 	const states = sites.map((site) => {
 		queues.set(site, []);
@@ -539,6 +542,25 @@ collabTest("copies which undo and redo at random converge", () => {
 			Assert.is(state.replica!.value, state.value);
 		}
 	}
+});
+
+collabTest("canUndo is false when others have taken back everything", () => {
+	const {states, sync} = network("ab", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([1, "", "XY", 2]));
+	sync();
+	Assert.ok(a.canUndo());
+	b.applyEdit(new Edit([1, "XY", "", 4]));
+	sync();
+	Assert.is(a.value, "ab");
+	Assert.not.ok(a.canUndo());
+	Assert.not.ok(a.undo());
+	Assert.not.ok(a.canRedo());
+	a.applyEdit(new Edit([2, "", "!", 2]));
+	Assert.ok(a.canUndo());
+	Assert.ok(a.undo());
+	Assert.is(a.value, "ab");
+	Assert.ok(a.canRedo());
 });
 
 collabTest("a copy can join from another's snapshot", () => {
