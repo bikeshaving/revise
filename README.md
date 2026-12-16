@@ -226,9 +226,21 @@ alice.trim({bob: bobVersion});
 const carol = Replica.from("carol", alice.snapshot());
 ```
 
-A replica which leaves for good keeps the others from trimming what it had
-not seen, so a long-lived document needs to agree on who is still taking
-part.
+- `forget(site)` — Stops waiting for a replica which has left for good, so
+  that `trim()` can discard what it had not seen. That replica must send
+  nothing more; if it comes back, it should start again from a snapshot.
+
+A replica which leaves without being forgotten keeps the others from
+trimming what it had not seen, so a long-lived document needs to agree on
+who is still taking part, for instance with a server which forgets clients
+that stay away too long.
+
+**A server.** [`examples/server`](examples/server) is a WebSocket server for
+one document, with a client page: new clients join from a snapshot, clients
+which reconnect are sent what they missed and resend what they made
+offline, and the server trims its log and forgets clients which stay away
+too long. Run it with `npm run example:server` and open
+http://localhost:3000 in several windows.
 
 ### `@b9g/revise/state.js`
 
