@@ -699,6 +699,16 @@ export class Replica {
 	}
 
 	/**
+	 * Stops waiting for a replica which has left for good, so that trim() can
+	 * discard what it had not seen. The site must send nothing more which it
+	 * made before this replica forgot it, and make no new edits.
+	 */
+	forget(site: string): void {
+		this[_latest].delete(site);
+		this[_peers].delete(site);
+	}
+
+	/**
 	 * The state of this replica, from which another can start with
 	 * `Replica.from()`. It holds the log, so call `trim()` first to keep it
 	 * small.

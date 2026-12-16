@@ -856,6 +856,23 @@ test("trim discards what every replica has, up to a checkpoint", () => {
 	Assert.is(a.value, "Hello!?");
 });
 
+test("forget stops waiting for a replica which has left", () => {
+	const a = new Replica("a", "abc");
+	const b = new Replica("b", "abc");
+	const c = new Replica("c", "abc");
+	// c makes one edit, which everyone gets, and then leaves.
+	const fromC = c.edit(new Edit([3, "", "!", 3]));
+	a.receive(fromC);
+	b.receive(fromC);
+	const fromA = a.edit(new Edit([0, "", ">", 4]));
+	b.receive(fromA);
+	Assert.is(a.trim({b: b.version}), 1, "c had not seen a's edit");
+	a.forget("c");
+	Assert.is(a.trim({b: b.version}), 1);
+	Assert.is(a.size, 0);
+	Assert.is(a.value, ">abc!");
+});
+
 test("a replica which joins from a snapshot takes part like any other", () => {
 	const {a, b, sync, edit} = connected("hello");
 	edit(a, new Edit([5, "", " world", 5]));
