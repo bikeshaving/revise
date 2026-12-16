@@ -126,6 +126,10 @@ export function *Editable(this: Context<EditableProps>, {
 		if (!area) return;
 
 		const sel = area.getSelectionRange();
+		if (liveSelectionRange(area)) {
+			state.select(sel);
+		}
+
 		if (
 			lastEditSelection &&
 			(lastEditSelection.start !== sel.start ||
@@ -142,10 +146,15 @@ export function *Editable(this: Context<EditableProps>, {
 	});
 
 	for ({state, children} of this) {
+		// After a remote edit, the state has moved the selection with the text
+		// around it; the DOM still has it at the old index.
+		const live = area && liveSelectionRange(area);
 		const selectionRange =
 			pendingSelection ??
 			historySelection ??
-			(area && liveSelectionRange(area));
+			(live && state.source === "remote" && state.selection
+				? state.selection
+				: live);
 		pendingSelection = undefined;
 		historySelection = undefined;
 

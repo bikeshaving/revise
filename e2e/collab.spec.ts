@@ -1,10 +1,10 @@
 import {expect, test} from "@playwright/test";
-import type {Page} from "@playwright/test";
+import type {Locator, Page} from "@playwright/test";
 
 const INITIAL = "The quick brown fox\njumps over the lazy dog.\n";
 const PEERS = ["alice", "bob", "carol"];
 
-function pane(page: Page, peer: string) {
+function pane(page: Page, peer: string): Locator {
 	return page.locator(`[data-peer="${peer}"]`);
 }
 
@@ -19,7 +19,7 @@ async function values(page: Page): Promise<string[]> {
 }
 
 /** Focuses a pane and puts the caret at `index`. */
-async function caret(page: Page, peer: string, index: number) {
+async function caret(page: Page, peer: string, index: number): Promise<void> {
 	await pane(page, peer).locator("[contenteditable]").focus();
 	await pane(page, peer)
 		.locator("content-area")
@@ -27,7 +27,7 @@ async function caret(page: Page, peer: string, index: number) {
 			el.setSelectionRange(index, index), index);
 }
 
-async function synced(page: Page) {
+async function synced(page: Page): Promise<string> {
 	await expect(page.locator(".collab")).toHaveAttribute("data-synced", "true");
 	const [first, ...rest] = await values(page);
 	for (const other of rest) {
@@ -123,6 +123,22 @@ test.describe("Collaboration demo", () => {
 		await page.keyboard.type(" Zzz");
 		expect(await synced(page)).toBe(
 			"Alice was here. The quick sly brown fox\njumps over the lazy dog. Zzz\n",
+		);
+	});
+
+	test("the caret moves with text which arrives before it", async ({page}) => {
+		await page.getByLabel("Bob online").uncheck();
+		await caret(page, "bob", "The quick".length);
+		await page.keyboard.type(" sl");
+		await caret(page, "alice", 0);
+		await page.keyboard.type("ALICE ");
+		// A click from script, so the focus and caret stay in Bob's pane.
+		await caret(page, "bob", "The quick sl".length);
+		await page.getByLabel("Bob online").evaluate((el: any) => el.click());
+		await expect.poll(() => value(page, "bob")).toContain("ALICE");
+		await page.keyboard.type("y");
+		expect(await synced(page)).toBe(
+			"ALICE The quick sly brown fox\njumps over the lazy dog.\n",
 		);
 	});
 

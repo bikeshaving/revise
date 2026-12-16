@@ -248,6 +248,14 @@ export class EditableState {
 		return true;
 	}
 
+	/**
+	 * Records where the selection is, so that remote edits can move it with
+	 * the text around it. Editable calls this as the selection changes.
+	 */
+	select(selection: SelectionRange | undefined): void {
+		this[_selection] = selection && {...selection};
+	}
+
 	setValue(
 		newValue: string,
 		options?: string | {source?: string; history?: boolean},

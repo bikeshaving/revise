@@ -10,10 +10,7 @@
 import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
-import type {ContentAreaElement} from "@b9g/revise/contentarea.js";
-import {Edit} from "@b9g/revise/edit.js";
-import {mapSelection} from "@b9g/revise/state.js";
-import type {ReplicaMessage, SelectionRange} from "@b9g/revise/state.js";
+import type {ReplicaMessage} from "@b9g/revise/state.js";
 
 interface Peer {
 	name: string;
@@ -47,22 +44,6 @@ function shuffle<T>(array: Array<T>): Array<T> {
 	return array;
 }
 
-/** The selection in `area`, if the document's selection is inside it. */
-function selectionIn(area: ContentAreaElement | null): SelectionRange | undefined {
-	const selection = document.getSelection();
-	if (
-		!area ||
-		!selection ||
-		!selection.anchorNode ||
-		!area.contains(selection.anchorNode) ||
-		!area.contains(document.activeElement)
-	) {
-		return undefined;
-	}
-
-	return area.getSelectionRange();
-}
-
 function renderLines(state: EditableState) {
 	const lines = state.value.split("\n");
 	if (lines[lines.length - 1] === "") {
@@ -85,7 +66,6 @@ export function* CollabDemo(
 	let jitter = true;
 	let packets: Array<Packet> = [];
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	let root: HTMLElement | undefined;
 
 	const peers: Array<Peer> = PEERS.map(({name, color}) => {
 		const peer: Peer = {
@@ -132,11 +112,6 @@ export function* CollabDemo(
 		}
 	};
 
-	const areaOf = (peer: Peer) =>
-		root?.querySelector<ContentAreaElement>(
-			`[data-peer="${peer.name.toLowerCase()}"] content-area`,
-		) ?? null;
-
 	const deliver = () => {
 		const now = Date.now();
 		const ready = packets
@@ -144,27 +119,11 @@ export function* CollabDemo(
 			.sort((a, b) => a.due - b.due);
 		packets = packets.filter((packet) => !ready.includes(packet));
 
-		// The Editable restores the caret by index, so move the caret of the
-		// pane being typed in past whatever arrives before it.
-		const carets = new Map<Peer, {value: string; selection: SelectionRange}>();
-		for (const {to} of ready) {
-			const selection = !carets.has(to) && selectionIn(areaOf(to));
-			if (selection) {
-				carets.set(to, {value: to.state.value, selection});
-			}
-		}
-
 		for (const {to, data} of ready) {
 			to.state.receive(JSON.parse(data));
 		}
 
 		this.refresh();
-		for (const [peer, {value, selection}] of carets) {
-			const edit = Edit.diff(value, peer.state.value);
-			const {start, end, direction} = mapSelection(selection, edit);
-			areaOf(peer)?.setSelectionRange(start, end, direction);
-		}
-
 		schedule();
 	};
 
@@ -201,9 +160,6 @@ export function* CollabDemo(
 	};
 
 	this.cleanup(() => clearTimeout(timer));
-	this.after((el: HTMLElement) => {
-		root = el;
-	});
 
 	for ({initial} of this) {
 		const synced =
