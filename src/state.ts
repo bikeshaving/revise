@@ -2,7 +2,7 @@ import {Edit} from "./edit.js";
 import {EditHistory} from "./history.js";
 import {Keyer} from "./keyer.js";
 import {Replica} from "./replica.js";
-import type {ReplicaId, ReplicaMessage} from "./replica.js";
+import type {ReplicaId, ReplicaMessage, ReplicaSnapshot} from "./replica.js";
 import type {SelectionRange} from "./contentarea.js";
 
 const _value = Symbol.for("EditableState._value");
@@ -17,7 +17,7 @@ const _publish = Symbol.for("EditableState._publish");
 const _revert = Symbol.for("EditableState._revert");
 
 export type {SelectionRange};
-export type {ReplicaMessage};
+export type {ReplicaMessage, ReplicaSnapshot};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	const ops = edit.operations();
@@ -108,6 +108,12 @@ export interface EditableStateOptions {
 
 	/** Called with the message for each local edit, to send to other copies. */
 	send?: (message: ReplicaMessage) => void;
+
+	/**
+	 * Joins a document already being edited, from another copy's
+	 * `replica.snapshot()`, instead of starting from `value`. Needs a site.
+	 */
+	snapshot?: ReplicaSnapshot;
 }
 
 export class EditableState {
@@ -153,14 +159,20 @@ export class EditableState {
 
 	constructor(options?: EditableStateOptions) {
 		this[_reverts] = new WeakMap<Edit, ReplicaId[]>();
-		this[_value] = options?.value ?? "";
+		if (options?.snapshot && options.site == null) {
+			throw new Error("EditableState needs a site to join from a snapshot");
+		}
+
+		this[_value] = options?.snapshot?.value ?? options?.value ?? "";
 		this[_history] = new EditHistory();
 		this[_keyer] = new Keyer();
 		this[_selection] = undefined;
 		this[_source] = null;
 		this[_send] = options?.send;
 		if (options?.site != null) {
-			this[_replica] = new Replica(options.site, this[_value]);
+			this[_replica] = options.snapshot
+				? Replica.from(options.site, options.snapshot)
+				: new Replica(options.site, this[_value]);
 		}
 	}
 

@@ -6,6 +6,10 @@ const _log = Symbol.for("Replica._log");
 const _known = Symbol.for("Replica._known");
 const _heads = Symbol.for("Replica._heads");
 const _waiting = Symbol.for("Replica._waiting");
+const _version = Symbol.for("Replica._version");
+const _latest = Symbol.for("Replica._latest");
+const _trimmed = Symbol.for("Replica._trimmed");
+const _seenOf = Symbol.for("Replica._seenOf");
 const _integrate = Symbol.for("Replica._integrate");
 const _isCheckpoint = Symbol.for("Replica._isCheckpoint");
 const _checkpointBefore = Symbol.for("Replica._checkpointBefore");
@@ -31,6 +35,36 @@ export interface ReplicaMessage {
 
 	/** The parts of an Edit against the author's document at the time. */
 	edit: Array<string | number>;
+}
+
+/**
+ * For each site, the highest clock of the edits from that site which a
+ * replica has integrated. A replica integrates each site's edits in order, so
+ * this says exactly which edits it has. Safe to pass through JSON.
+ */
+export type ReplicaVersion = Record<string, number>;
+
+/**
+ * The state of a replica, from which a new replica can start without the
+ * edits before it. Safe to pass through JSON.
+ */
+export interface ReplicaSnapshot {
+	value: string;
+	clock: number;
+
+	/** The edits discarded by `trim()`, as a version. */
+	trimmed: ReplicaVersion;
+
+	/** For each site, what the latest edit from it had seen. */
+	latest: Record<string, ReplicaVersion>;
+	heads: ReplicaId[];
+	log: Array<{
+		id: ReplicaId;
+		parents: ReplicaId[];
+		edit: Array<string | number>;
+		applied: Array<string | number>;
+	}>;
+	waiting: ReplicaMessage[];
 }
 
 interface Entry {
@@ -120,6 +154,13 @@ export class Replica {
 	declare [_known]: Map<string, Entry>;
 	declare [_heads]: Map<string, ReplicaId>;
 	declare [_waiting]: ReplicaMessage[];
+	declare [_version]: Map<string, number>;
+
+	/** For each site, what the latest edit integrated from it had seen. */
+	declare [_latest]: Map<string, Map<string, number>>;
+
+	/** For each site, the highest clock of its edits which trim() discarded. */
+	declare [_trimmed]: Map<string, number>;
 
 	/**
 	 * @param site - A name for this replica which no other replica of the
@@ -133,6 +174,9 @@ export class Replica {
 		this[_known] = new Map<string, Entry>();
 		this[_heads] = new Map<string, ReplicaId>();
 		this[_waiting] = [];
+		this[_version] = new Map<string, number>();
+		this[_latest] = new Map<string, Map<string, number>>();
+		this[_trimmed] = new Map<string, number>();
 		this.site = site;
 		this[_value] = value;
 	}
@@ -141,14 +185,174 @@ export class Replica {
 		return this[_value];
 	}
 
-	/** The number of edits this replica has integrated. */
+	/** The number of edits in this replica's log. */
 	get size(): number {
 		return this[_log].length;
 	}
 
+	/**
+	 * For each site, the highest clock of the edits from that site which this
+	 * replica has integrated. Pass it to the other replicas' `trim()`.
+	 */
+	get version(): ReplicaVersion {
+		return Object.fromEntries(this[_version]);
+	}
+
 	/** Whether this replica has integrated the edit with the given id. */
 	has(id: ReplicaId): boolean {
-		return this[_known].has(keyOf(id));
+		return (
+			this[_known].has(keyOf(id)) || id[0] <= (this[_trimmed].get(id[1]) ?? 0)
+		);
+	}
+
+	/**
+	 * Discards the start of the log, which no message still to come can be
+	 * concurrent with, to save memory. Discarded edits can no longer be
+	 * reverted. Messages are still accepted in any order afterwards.
+	 *
+	 * `versions` maps the site of each other replica to a `version` it
+	 * reported, which may be out of date. Every replica of the document must
+	 * be accounted for, including any which started from a snapshot, either
+	 * there or by having sent this replica an edit. A replica with neither
+	 * keeps everything from being discarded.
+	 *
+	 * An edit can go once each other replica is known to have integrated it:
+	 * the latest edit received from it had seen it, or it reported a version
+	 * which includes it, and this replica has integrated every edit that
+	 * replica had made by then. Any message still to come from it was made
+	 * after it saw the edit.
+	 *
+	 * Returns the number of edits discarded.
+	 */
+	trim(versions: Record<string, ReplicaVersion> = {}): number {
+		// For each other site, what it is known to have integrated.
+		const known = new Map<string, Map<string, number>>();
+		for (const [site, seen] of this[_latest]) {
+			if (site !== this.site) {
+				known.set(site, new Map(seen));
+			}
+		}
+
+		for (const site in versions) {
+			if (site === this.site) {
+				continue;
+			}
+
+			const report = versions[site];
+			let covered = known.get(site);
+			if (!covered) {
+				covered = new Map();
+				known.set(site, covered);
+			}
+
+			// The report counts once this replica has every edit which the
+			// reporting one had made.
+			if ((report[site] ?? 0) <= (this[_version].get(site) ?? 0)) {
+				for (const other in report) {
+					if ((covered.get(other) ?? 0) < report[other]) {
+						covered.set(other, report[other]);
+					}
+				}
+			}
+		}
+
+		let k = 0;
+		while (k < this[_log].length) {
+			const [clock, site] = this[_log][k].id;
+			let everywhere = true;
+			for (const covered of known.values()) {
+				if ((covered.get(site) ?? 0) < clock) {
+					everywhere = false;
+					break;
+				}
+			}
+
+			if (!everywhere) {
+				break;
+			}
+
+			k++;
+		}
+
+		k = this[_checkpointBefore](k);
+		for (const entry of this[_log].splice(0, k)) {
+			this[_known].delete(entry.key);
+			const [clock, site] = entry.id;
+			if ((this[_trimmed].get(site) ?? 0) < clock) {
+				this[_trimmed].set(site, clock);
+			}
+		}
+
+		return k;
+	}
+
+	/**
+	 * The state of this replica, from which another can start with
+	 * `Replica.from()`. It holds the log, so call `trim()` first to keep it
+	 * small.
+	 */
+	snapshot(): ReplicaSnapshot {
+		return {
+			value: this[_value],
+			clock: this[_clock],
+			trimmed: Object.fromEntries(this[_trimmed]),
+			latest: Object.fromEntries(
+				Array.from(this[_latest], ([site, seen]) => [
+					site,
+					Object.fromEntries(seen),
+				]),
+			),
+			heads: Array.from(this[_heads].values()),
+			log: this[_log].map((entry) => ({
+				id: entry.id,
+				parents: entry.parents,
+				edit: entry.edit.parts.slice(),
+				applied: entry.applied.parts.slice(),
+			})),
+			waiting: this[_waiting].slice(),
+		};
+	}
+
+	/**
+	 * Starts a replica from another's snapshot. The new replica needs a site
+	 * which no other replica of the document uses, and the others must count
+	 * it in their calls to `trim()` from then on.
+	 */
+	static from(site: string, snapshot: ReplicaSnapshot): Replica {
+		const replica = new Replica(site, snapshot.value);
+		replica[_clock] = snapshot.clock;
+		for (const site in snapshot.trimmed) {
+			replica[_trimmed].set(site, snapshot.trimmed[site]);
+			replica[_version].set(site, snapshot.trimmed[site]);
+		}
+
+		for (const {id, parents, edit, applied} of snapshot.log) {
+			const entry: Entry = {
+				id,
+				key: keyOf(id),
+				parents,
+				edit: new Edit(edit),
+				seen: replica[_seenOf](id, parents),
+				applied: new Edit(applied),
+			};
+			replica[_log].push(entry);
+			replica[_known].set(entry.key, entry);
+			replica[_version].set(id[1], id[0]);
+		}
+
+		for (const id of snapshot.heads) {
+			replica[_heads].set(keyOf(id), id);
+		}
+
+		for (const site in snapshot.latest) {
+			replica[_latest].set(
+				site,
+				new Map(Object.entries(snapshot.latest[site])),
+			);
+		}
+
+		replica[_waiting] = snapshot.waiting.slice();
+		return replica;
 	}
 
 	/**
@@ -266,11 +470,20 @@ export class Replica {
 		);
 	}
 
-	[_integrate](message: ReplicaMessage): Edit {
-		const {id, parents} = message;
-		const seen = new Map<string, number>();
+	/**
+	 * What an edit with the given parents has seen: everything they had seen,
+	 * and everything trim() discarded, which every edit still to come has
+	 * seen.
+	 */
+	[_seenOf](id: ReplicaId, parents: ReplicaId[]): Map<string, number> {
+		const seen = new Map(this[_trimmed]);
 		for (const parent of parents) {
-			for (const [site, clock] of this[_known].get(keyOf(parent))!.seen) {
+			const entry = this[_known].get(keyOf(parent));
+			if (!entry) {
+				continue;
+			}
+
+			for (const [site, clock] of entry.seen) {
 				if ((seen.get(site) ?? 0) < clock) {
 					seen.set(site, clock);
 				}
@@ -278,12 +491,17 @@ export class Replica {
 		}
 
 		seen.set(id[1], id[0]);
+		return seen;
+	}
+
+	[_integrate](message: ReplicaMessage): Edit {
+		const {id, parents} = message;
 		const entry: Entry = {
 			id,
 			key: keyOf(id),
 			parents,
 			edit: new Edit(message.edit),
-			seen,
+			seen: this[_seenOf](id, parents),
 			applied: undefined!,
 		};
 
@@ -305,6 +523,8 @@ export class Replica {
 		}
 
 		this[_heads].set(entry.key, id);
+		this[_version].set(id[1], id[0]);
+		this[_latest].set(id[1], entry.seen);
 		this[_clock] = Math.max(this[_clock], id[0]);
 		if (direct) {
 			entry.applied = entry.edit;

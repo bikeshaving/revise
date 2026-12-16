@@ -541,4 +541,23 @@ collabTest("copies which undo and redo at random converge", () => {
 	}
 });
 
+collabTest("a copy can join from another's snapshot", () => {
+	const sent: ReplicaMessage[] = [];
+	const send = (message: ReplicaMessage) => sent.push(message);
+	const a = new EditableState({value: "hello", site: "a", send});
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	const snapshot = JSON.parse(JSON.stringify(a.replica!.snapshot()));
+	const c = new EditableState({site: "c", snapshot, send});
+	Assert.is(c.value, "hello world");
+	a.applyEdit(new Edit([11, "", "!", 11]));
+	c.applyEdit(new Edit([0, "h", "H", 11]));
+	for (const message of sent) {
+		a.receive(message);
+		c.receive(message);
+	}
+	Assert.is(a.value, "Hello world!");
+	Assert.is(c.value, "Hello world!");
+	Assert.throws(() => new EditableState({snapshot}), /site/);
+});
+
 collabTest.run();

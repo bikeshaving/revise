@@ -2,7 +2,7 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 import {consolidate, Edit, factor, Subseq as S} from "../src/edit";
 import {Replica} from "../src/replica";
-import type {ReplicaId, ReplicaMessage} from "../src/replica";
+import type {ReplicaId, ReplicaMessage, ReplicaVersion} from "../src/replica";
 
 const test = suite("Replica");
 
@@ -686,6 +686,192 @@ test("KNOWN GAP: typing backward at the same place interleaves", () => {
 		),
 	);
 	Assert.is(value, "[zcybxa]");
+});
+
+// --- trimming and snapshots ---
+
+/**
+ * Runs two networks side by side with the same edits and deliveries. In one,
+ * replicas report their versions now and then, trim with the reports they
+ * have, which may be out of date, and new replicas join from snapshots. The
+ * other keeps everything. Trimming must change nothing that can be seen.
+ * Returns a description of the first problem and the number of edits trimmed.
+ */
+function simulateTrim(
+	nReplicas: number,
+	nSteps: number,
+	nJoins: number,
+): [problem: string | null, trimmed: number] {
+	let next = 0x4e00;
+	const fresh = (n: number) => {
+		let t = "";
+		for (let i = 0; i < n; i++) t += String.fromCharCode(next++);
+		return t;
+	};
+	const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+	const start = fresh(ri(6));
+	const trimming: Replica[] = [];
+	const keeping: Replica[] = [];
+	const reports: ReplicaVersion[] = [];
+	// The step of each replica's latest trim, and when each message was made.
+	const lastTrim: number[] = [];
+	const madeAt = new Map<ReplicaMessage, number>();
+	const messages: ReplicaMessage[] = [];
+	for (let i = 0; i < nReplicas; i++) {
+		trimming.push(new Replica(String(i), start));
+		keeping.push(new Replica(String(i), start));
+		reports.push({});
+		lastTrim.push(-1);
+	}
+
+	let trimmed = 0;
+	let joins = 0;
+	const compare = (where: string): string | null => {
+		for (let i = 0; i < trimming.length; i++) {
+			if (trimming[i].value !== keeping[i].value) {
+				return `site ${i} differs from the replica which keeps everything ${where}`;
+			}
+		}
+		return null;
+	};
+
+	for (let step = 0; step < nSteps; step++) {
+		const i = ri(trimming.length);
+		const roll = rnd();
+		if (roll < 0.35) {
+			const text = trimming[i].value;
+			let edit: Edit | null;
+			const recent = messages.filter((m) => madeAt.get(m)! > lastTrim[i]);
+			if (recent.length && rnd() < 0.2) {
+				const ids = [recent[ri(recent.length)].id];
+				edit = trimming[i].revert(ids);
+				const other = keeping[i].revert(ids);
+				if (JSON.stringify(edit?.parts) !== JSON.stringify(other?.parts)) {
+					return [
+						"revert differs from the replica which keeps everything",
+						trimmed,
+					];
+				}
+			} else {
+				edit = randomEdit(text, fresh);
+			}
+			if (!edit) continue;
+			const message = trimming[i].edit(edit);
+			if (JSON.stringify(message) !== JSON.stringify(keeping[i].edit(edit))) {
+				return ["a local edit made a different message", trimmed];
+			}
+			messages.push(message);
+			madeAt.set(message, step);
+		} else if (roll < 0.7 || (roll < 0.75 && step % 3)) {
+			if (!messages.length) continue;
+			const message = messages[ri(messages.length)];
+			const a = trimming[i].receive(clone(message));
+			const b = keeping[i].receive(clone(message));
+			if (JSON.stringify(a?.parts) !== JSON.stringify(b?.parts)) {
+				return ["receive returned a different edit", trimmed];
+			}
+		} else if (roll < 0.75) {
+			// Catch up on everything; now and then, everyone does.
+			const quiet = rnd() < 0.15;
+			for (let j = 0; j < trimming.length; j++) {
+				if (j !== i && !quiet) continue;
+				for (const message of messages) {
+					trimming[j].receive(clone(message));
+					keeping[j].receive(clone(message));
+				}
+			}
+		} else if (roll < 0.87) {
+			reports[i] = trimming[i].version;
+		} else if (roll < 0.97) {
+			const others: Record<string, ReplicaVersion> = {};
+			reports.forEach((report, j) => {
+				if (j !== i) others[String(j)] = report;
+			});
+			const size = trimming[i].size;
+			const count = trimming[i].trim(others);
+			if (trimming[i].size !== size - count) {
+				return ["trim returned the wrong count", trimmed];
+			}
+			trimmed += count;
+			lastTrim[i] = step;
+		} else if (joins < nJoins) {
+			const site = String(trimming.length);
+			trimming.push(Replica.from(site, clone(trimming[i].snapshot())));
+			keeping.push(Replica.from(site, clone(keeping[i].snapshot())));
+			reports.push(trimming[trimming.length - 1].version);
+			lastTrim.push(lastTrim[i]);
+			joins++;
+		}
+
+		const problem = compare(`at step ${step}`);
+		if (problem) return [problem, trimmed];
+	}
+
+	for (let i = 0; i < trimming.length; i++) {
+		for (const message of messages.slice().reverse()) {
+			trimming[i].receive(clone(message));
+			keeping[i].receive(clone(message));
+		}
+	}
+
+	const problem = compare("after full delivery");
+	if (problem) return [problem, trimmed];
+	for (const replica of trimming) {
+		if (replica.value !== trimming[0].value) {
+			return ["replicas disagree after full delivery", trimmed];
+		}
+	}
+
+	return [null, trimmed];
+}
+
+test("trimming and joining from snapshots change nothing", () => {
+	seed = 7;
+	let total = 0;
+	for (let r = 0; r < 150; r++) {
+		const [problem, trimmed] = simulateTrim(2 + ri(3), 200, ri(3));
+		if (problem) Assert.unreachable(`run ${r}: ${problem}`);
+		total += trimmed;
+	}
+	Assert.ok(total > 1000, `only ${total} edits were trimmed`);
+});
+
+test("trim discards what every replica has, up to a checkpoint", () => {
+	const {a, b, sync, edit} = connected("hello");
+	const first = edit(a, new Edit([5, "", "!", 5]));
+	edit(b, new Edit([0, "h", "H", 5]));
+	sync();
+	Assert.is(a.trim(), 0, "b's edit had not seen a's");
+	Assert.is(a.trim({b: {}}), 0);
+	Assert.is(a.trim({b: b.version}), 2);
+	Assert.is(a.size, 0);
+	Assert.ok(a.has(first.id));
+	Assert.is(a.revert([first.id]), null);
+	// A report of an edit this replica has not integrated stops trimming.
+	const late = edit(b, new Edit([6, "", "?", 6]));
+	Assert.is(b.trim({a: a.version}), 2);
+	Assert.is(a.trim({b: b.version}), 0);
+	a.receive(late);
+	Assert.is(a.trim(), 1, "b's latest edit had seen everything");
+	Assert.is(a.value, "Hello!?");
+});
+
+test("a replica which joins from a snapshot takes part like any other", () => {
+	const {a, b, sync, edit} = connected("hello");
+	edit(a, new Edit([5, "", " world", 5]));
+	sync();
+	a.trim({b: b.version});
+	const c = Replica.from("c", JSON.parse(JSON.stringify(a.snapshot())));
+	Assert.is(c.value, "hello world");
+	const fromC = c.edit(new Edit([0, "h", "H", 11]));
+	const fromB = b.edit(new Edit([11, "", "!", 11]));
+	a.receive(fromC);
+	b.receive(fromC);
+	c.receive(fromB);
+	a.receive(fromB);
+	Assert.is(a.value, "Hello world!");
+	Assert.is(b.value, "Hello world!");
+	Assert.is(c.value, "Hello world!");
 });
 
 test("concurrent edits which change nothing in an empty document", () => {

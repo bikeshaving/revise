@@ -178,14 +178,57 @@ bob.value; // "Hello world"
 - `receive(message): Edit | null` — Integrate a message. Returns the edit which
   takes the previous value to the new one, or `null` if the value did not
   change (a duplicate, or a message waiting for one it depends on).
+- `revert(ids): Edit | null` — Selective undo. Computes the edit which takes
+  back the edits with the given ids in the current value, and leaves every
+  other edit in place: characters they inserted are deleted, and characters
+  they deleted come back where they were, unless someone else deleted them
+  too. It does not change the value; pass the result to `edit()` to apply and
+  send it. Any replica can revert any edit it has, its own or another's.
+  Returns `null` if there is nothing left to undo. To redo, revert the edit
+  which did the undoing.
 - `has(id): boolean`, `size: number`
+
+```js
+const message = alice.edit(new Edit([5, "", "!", 5])); // "hello!"
+bob.receive(message);
+bob.edit(new Edit([0, "h", "H", 6])); // "Hello!"
+const undo = alice.revert([message.id]);
+alice.edit(undo); // "hello", then "Hello" once Bob's edit arrives
+```
 
 A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
 the latest edits its author had seen, and the parts of a plain `Edit`. It is
 safe to send as JSON.
 
-The log of edits is kept for the life of the replica. Trimming it, and
-bringing in a replica which starts from a later value, are not handled yet.
+**Trimming and joining.** A replica keeps a log of edits so that it can
+place edits which arrive late, and revert old ones. Once no message still to
+come can be concurrent with the start of the log, that part can go:
+
+- `version: ReplicaVersion` — For each site, the highest clock of its edits
+  which this replica has integrated, such as `{alice: 12, bob: 9}`. Safe to
+  send as JSON.
+- `trim(versions?): number` — Discards the start of the log which every
+  other replica is known to have integrated, and returns how many edits it
+  discarded. `versions` maps each other replica's site to a version it
+  reported, which may be out of date. A replica which has sent this one an
+  edit needs no report; the latest edit received from it says what it had
+  seen. Every replica of the document must be accounted for one way or the
+  other, or nothing is discarded. Discarded edits can no longer be reverted.
+- `snapshot(): ReplicaSnapshot` — The replica's state, safe to send as JSON.
+- `Replica.from(site, snapshot)` — Starts a new replica from a snapshot,
+  without the edits before it. The others must account for it in `trim()`
+  from then on.
+
+```js
+// Each replica shares its version now and then, for instance with messages.
+alice.trim({bob: bobVersion});
+// A new replica joins from anyone's snapshot.
+const carol = Replica.from("carol", alice.snapshot());
+```
+
+A replica which leaves for good keeps the others from trimming what it had
+not seen, so a long-lived document needs to agree on who is still taking
+part.
 
 ### `@b9g/revise/state.js`
 
@@ -228,5 +271,7 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   with nothing left to undo, such as text someone else has since deleted, is
   skipped.
 - `replica: Replica | undefined` — The replica, when a site was given.
+- The `snapshot` option joins a document which is already being edited, from
+  another copy's `replica.snapshot()`, instead of starting from `value`.
 - `reset(value)` starts a new replica, so every copy must reset to the same
   value.
