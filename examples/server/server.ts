@@ -24,7 +24,11 @@ import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
 import {EditableState} from "../../src/state.ts";
-import type {ReplicaMessage, ReplicaVersion} from "../../src/state.ts";
+import type {
+	ReplicaId,
+	ReplicaMessage,
+	ReplicaVersion,
+} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
 
@@ -76,8 +80,11 @@ function send(socket: Socket, data: ToClient): void {
 	socket.send(JSON.stringify(data));
 }
 
+/** How far back each client's undo can still revert, as it last reported. */
+const reaches = new Map<string, ReplicaId | undefined>();
+
 function trim(): void {
-	replica.trim(Object.fromEntries(versions));
+	replica.trim(Object.fromEntries(versions), Array.from(reaches.values()));
 }
 
 setInterval(() => {
@@ -85,6 +92,7 @@ setInterval(() => {
 		if (Date.now() - since > GRACE) {
 			away.delete(site);
 			versions.delete(site);
+			reaches.delete(site);
 			replica.forget(site);
 		}
 	}
@@ -137,6 +145,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 			socket.data.id = data.id;
 			away.delete(data.id);
 			versions.set(data.id, version);
+			reaches.set(data.id, data.reach);
 			send(socket, {
 				type: "welcome",
 				id: data.id,
@@ -171,6 +180,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 
 		case "version": {
 			versions.set(socket.data.id!, data.version);
+			reaches.set(socket.data.id!, data.reach);
 			trim();
 			send(socket, {type: "version", version: replica.version});
 			return;

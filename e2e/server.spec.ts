@@ -10,8 +10,12 @@ const port = (Number(process.env.PORT) || 3456) + 1;
 const url = `http://localhost:${port}/`;
 
 /** A client in its own browser context, as a separate person would be. */
+/** The clients opened by the current test, closed after it. */
+const opened: Page[] = [];
+
 async function client(browser: Browser): Promise<Page> {
 	const page = await (await browser.newContext()).newPage();
+	opened.push(page);
 	await page.goto(url);
 	await expect(page.locator("main")).toHaveAttribute("data-connected", "true");
 	return page;
@@ -69,6 +73,12 @@ async function serverValue(page: Page): Promise<string> {
 
 // The tests share one server, so each starts from whatever the last left.
 test.describe.configure({mode: "serial"});
+
+test.afterEach(async () => {
+	for (const page of opened.splice(0)) {
+		await page.context().close();
+	}
+});
 
 test.describe("Collaboration server", () => {
 	test("edits reach every client through the server", async ({browser}) => {
@@ -133,10 +143,11 @@ test.describe("Collaboration server", () => {
 		await typeAt(a, 0, "t");
 		await expect.poll(() => value(b)).toContain("t");
 		// Clients report every 2 seconds; clients from earlier tests which
-		// disconnected are forgotten after the grace period.
+		// disconnected are forgotten after the grace period. The edit which a
+		// can still undo stays.
 		await expect
 			.poll(async () => (await serverState(a)).size, {timeout: 20_000})
-			.toBe(0);
+			.toBe(1);
 		// Trimming changes nothing that can be seen.
 		await typeAt(b, 0, "u");
 		await expect.poll(() => value(a)).toMatch(/^ut/);
@@ -150,13 +161,17 @@ test.describe("Collaboration server", () => {
 		await b.getByRole("button", {name: "Go offline"}).click();
 		await typeAt(b, 0, "late ");
 		await typeAt(a, 0, "kept ");
-		// Past the grace period of 4 seconds, so the server stops waiting for
-		// b and trims what b has not seen.
+		await expect.poll(async () => serverValue(b)).toMatch(/^kept /);
+		// a leaves, so nothing it could undo holds trimming back. Past the
+		// grace period of 4 seconds, the server stops waiting for a and b, and
+		// trims what b has not seen.
+		await a.context().close();
 		await expect
-			.poll(async () => (await serverState(a)).size, {timeout: 20_000})
+			.poll(async () => (await serverState(b)).size, {timeout: 20_000})
 			.toBe(0);
 		await b.getByRole("button", {name: "Go online"}).click();
-		const merged = await converged([a, b], ["late ", "kept "]);
+		const c = await client(browser);
+		const merged = await converged([b, c], ["late ", "kept "]);
 		expect(merged).toMatch(/^(late kept |kept late )/);
 	});
 

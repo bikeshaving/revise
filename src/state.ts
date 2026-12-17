@@ -1,6 +1,6 @@
 import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
-import {EditHistory} from "./history.js";
+import {EditHistory, revertible} from "./history.js";
 import type {HistoryGroup} from "./history.js";
 import {Keyer} from "./keyer.js";
 import {compareIds, Replica} from "./replica.js";
@@ -24,6 +24,8 @@ const _generation = Symbol.for("EditableState._generation");
 const _canRevertCache = Symbol.for("EditableState._canRevertCache");
 const _canRevertGeneration = Symbol.for("EditableState._canRevertGeneration");
 const _canRevert = Symbol.for("EditableState._canRevert");
+const _foreign = Symbol.for("EditableState._foreign");
+const _hint = Symbol.for("EditableState._hint");
 
 export type {SelectionRange};
 export type {ReplicaId, ReplicaMessage, ReplicaSnapshot, ReplicaVersion};
@@ -149,6 +151,12 @@ export class EditableState {
 	declare [_replica]: Replica;
 	declare [_send]: ((message: ReplicaMessage) => void) | undefined;
 
+	/**
+	 * Counts the changes to the value from outside the history: remote edits,
+	 * and local edits which skip it.
+	 */
+	declare [_foreign]: number;
+
 	/** Changes on every change to the value or the history. */
 	declare [_generation]: number;
 	declare [_canRevertCache]: Map<string, boolean>;
@@ -165,6 +173,7 @@ export class EditableState {
 		this[_selection] = undefined;
 		this[_source] = null;
 		this[_send] = options?.send;
+		this[_foreign] = 0;
 		this[_generation] = 0;
 		this[_canRevertCache] = new Map<string, boolean>();
 		this[_canRevertGeneration] = -1;
@@ -217,6 +226,24 @@ export class EditableState {
 		return this[_replica].size;
 	}
 
+	/**
+	 * The oldest edit which undo or redo here could still revert, if any.
+	 * Report it to the other copies with `version`, for their calls to
+	 * `trim()`: none of them may discard it while this copy may revert it.
+	 */
+	get reach(): ReplicaId | undefined {
+		let reach: ReplicaId | undefined;
+		for (const group of this[_history].groups()) {
+			for (const id of group.ids) {
+				if (!reach || compareIds(id, reach) < 0) {
+					reach = id;
+				}
+			}
+		}
+
+		return reach;
+	}
+
 	applyEdit(
 		edit: Edit,
 		options?: string | {source?: string; history?: boolean},
@@ -236,9 +263,10 @@ export class EditableState {
 		this[_value] = edit.apply(this[_value]);
 		this[_keyer].transform(edit);
 		if (message && recordHistory && source !== "history") {
-			this[_history].append(edit, message.id);
-		} else {
+			this[_history].append(edit, message.id, this[_foreign]);
+		} else if (message) {
 			// Edits on either side of one outside the history are not grouped.
+			this[_foreign]++;
 			this[_history].checkpoint();
 		}
 
@@ -260,6 +288,7 @@ export class EditableState {
 		}
 
 		// Local edits on either side of a remote edit are not grouped.
+		this[_foreign]++;
 		this[_generation]++;
 		this[_history].checkpoint();
 		this[_value] = this[_replica].value;
@@ -349,8 +378,7 @@ export class EditableState {
 
 	/**
 	 * Discards the start of the log, which no message still to come can be
-	 * concurrent with, to save memory. Edits which undo or redo could still
-	 * take back are kept.
+	 * concurrent with, and which no copy can still revert, to save memory.
 	 *
 	 * `versions` maps the id of each other copy to a `version` it reported,
 	 * which may be out of date. Every copy of the document must be accounted
@@ -358,15 +386,21 @@ export class EditableState {
 	 * neither keeps everything from being discarded. A copy which has never
 	 * had company can trim with no versions.
 	 *
+	 * `reaches` are the `reach` other copies reported with those versions.
+	 * Nothing from the oldest of them on, or from this copy's own, is
+	 * discarded. A copy with a revert on its way keeps it in its reach until
+	 * the revert is in the version it reports.
+	 *
 	 * Returns the number of edits discarded.
 	 */
-	trim(versions: Record<string, ReplicaVersion> = {}): number {
-		let keep: ReplicaId | undefined;
-		for (const group of this[_history].groups()) {
-			for (const id of group) {
-				if (!keep || compareIds(id, keep) < 0) {
-					keep = id;
-				}
+	trim(
+		versions: Record<string, ReplicaVersion> = {},
+		reaches: Array<ReplicaId | undefined> = [],
+	): number {
+		let keep = this.reach;
+		for (const reach of reaches) {
+			if (reach && (!keep || compareIds(reach, keep) < 0)) {
+				keep = reach;
 			}
 		}
 
@@ -396,21 +430,38 @@ export class EditableState {
 	}
 
 	/**
-	 * Reverts a group of edits and sends the edit which did it. Returns its
-	 * id, or null if there was nothing left to revert.
+	 * Takes a group back, or forward again, by reverting its edits, and sends
+	 * the revert. Returns null if nothing was left of it to take back.
 	 */
-	[_revert](group: HistoryGroup): ReplicaId | null {
-		const edit = this[_replica].revert(group);
-		if (!edit) {
+	[_revert](
+		group: HistoryGroup,
+	): {id: ReplicaId; edit: Edit; mark: number} | null {
+		const result = this[_replica].revert(revertible(group), this[_hint](group));
+		if (!result) {
 			return null;
 		}
 
-		const message = this[_publish](edit)!;
+		const {message, edit} = result;
+		if (this[_send]) {
+			this[_send](message);
+		}
+
 		this[_value] = this[_replica].value;
 		this[_keyer].transform(edit);
 		this[_selection] = selectionRangeFromEdit(edit);
 		this[_source] = "history";
-		return message.id;
+		return {id: message.id, edit, mark: this[_foreign]};
+	}
+
+	/**
+	 * The change which taking a group back or forward makes, if it is known
+	 * without asking the replica: nothing from outside the history has
+	 * changed the value since the group last changed.
+	 */
+	[_hint](group: HistoryGroup): Edit | undefined {
+		return group.mark === this[_foreign]
+			? group.edit.invert().normalize()
+			: undefined;
 	}
 
 	[_canRevert](kind: string, groups: HistoryGroup[]): boolean {
@@ -421,7 +472,12 @@ export class EditableState {
 
 		let result = this[_canRevertCache].get(kind);
 		if (result === undefined) {
-			result = groups.some((group) => !!this[_replica].revert(group));
+			result = groups.some((group) => {
+				const hint = this[_hint](group);
+				return hint
+					? hint.parts.length > 1
+					: !!this[_replica].reverting(revertible(group));
+			});
 			this[_canRevertCache].set(kind, result);
 		}
 

@@ -626,4 +626,162 @@ collabTest("a copy can join from another's snapshot", () => {
 	Assert.is(new EditableState({snapshot}).value, "hello world");
 });
 
+collabTest("undo after a later group deleted some of its text", () => {
+	const state = new EditableState({value: ""});
+	state.applyEdit(new Edit([0, "", "ab", 0]));
+	state.checkpoint();
+	state.applyEdit(new Edit([1, "b", "", 2]));
+	Assert.ok(state.undo());
+	Assert.is(state.value, "ab");
+	Assert.ok(state.undo());
+	Assert.is(state.value, "");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "ab");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "a");
+	Assert.ok(state.undo());
+	Assert.ok(state.undo());
+	Assert.is(state.value, "");
+});
+
+/** Two connected copies, delivering each message at once. */
+function pair(value: string): [EditableState, EditableState] {
+	const states: EditableState[] = [];
+	for (const id of ["a", "b"]) {
+		states.push(
+			new EditableState({
+				value,
+				id,
+				send: (message) => states[id === "a" ? 1 : 0].receive(message),
+			}),
+		);
+	}
+
+	return [states[0], states[1]];
+}
+
+function type(
+	state: EditableState,
+	at: number,
+	del: number,
+	ins: string,
+): void {
+	const value = state.value;
+	state.checkpoint();
+	state.applyEdit(
+		Edit.builder(value)
+			.retain(at)
+			.delete(del)
+			.insert(ins)
+			.retain(value.length - at - del)
+			.build(),
+	);
+}
+
+collabTest("undo after a remote edit takes back restored text too", () => {
+	const [a, b] = pair("Z");
+	type(a, 0, 0, "ab");
+	type(a, 1, 1, "");
+	type(b, 2, 0, "!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abZ!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "Z!");
+	Assert.is(b.value, "Z!");
+});
+
+collabTest("undo after a remote edit restores text in its place", () => {
+	const [a, b] = pair("abcdef");
+	type(a, 4, 0, "xy");
+	type(a, 6, 1, "x");
+	type(a, 5, 3, "x");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abcdxyxf");
+	type(b, 8, 0, ".");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abcdxyef.");
+	Assert.is(b.value, "abcdxyef.");
+});
+
+collabTest("redo after a remote edit takes back restored text again", () => {
+	const [a, b] = pair("Z");
+	type(a, 0, 0, "ab");
+	type(a, 1, 1, "");
+	a.undo();
+	a.undo();
+	type(b, 1, 0, "!");
+	Assert.ok(a.redo());
+	Assert.is(a.value, "abZ!");
+	Assert.ok(a.redo());
+	Assert.is(a.value, "aZ!");
+	Assert.is(b.value, "aZ!");
+});
+
+/** A small deterministic PRNG, so that failures can be replayed. */
+function random(seed: number): () => number {
+	return () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function randomEdit(value: string, next: () => number): Edit {
+	const start = Math.floor(next() * (value.length + 1));
+	const end = Math.min(
+		value.length,
+		start + (next() < 0.5 ? 0 : Math.floor(next() * 4)),
+	);
+	const inserted = next() < 0.3 && end > start
+		? ""
+		: "xyz".slice(0, 1 + Math.floor(next() * 3));
+	return Edit.builder(value)
+		.retain(start)
+		.delete(end - start)
+		.insert(inserted)
+		.retain(value.length - end)
+		.build();
+}
+
+collabTest("alone, undo and redo step through the values like a stack", () => {
+	for (let run = 0; run < 300; run++) {
+		const next = random(run + 1);
+		const state = new EditableState({value: "abcdef"});
+		const undos: string[] = [];
+		const redos: string[] = [];
+		for (let step = 0; step < 40; step++) {
+			const roll = next();
+			const where = `run ${run}, step ${step}`;
+			if (roll < 0.55) {
+				const edit = randomEdit(state.value, next);
+				if (edit.normalize().operations().every((op) => op.type === "retain")) {
+					continue;
+				}
+
+				undos.push(state.value);
+				redos.length = 0;
+				state.checkpoint();
+				state.applyEdit(edit);
+			} else if (roll < 0.8) {
+				const value = state.value;
+				Assert.is(state.canUndo(), undos.length > 0, where);
+				Assert.is(state.undo(), undos.length > 0, where);
+				if (undos.length) {
+					redos.push(value);
+					Assert.is(state.value, undos.pop(), where);
+				}
+			} else {
+				const value = state.value;
+				Assert.is(state.canRedo(), redos.length > 0, where);
+				Assert.is(state.redo(), redos.length > 0, where);
+				if (redos.length) {
+					undos.push(value);
+					Assert.is(state.value, redos.pop(), where);
+				}
+			}
+		}
+	}
+});
+
 collabTest.run();

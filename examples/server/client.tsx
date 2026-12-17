@@ -224,6 +224,7 @@ function *Client(this: Context) {
 			protocol: PROTOCOL,
 			id,
 			version: state && state.version,
+			reach: state && state.reach,
 		});
 	});
 	link.onClose = () => {
@@ -235,7 +236,7 @@ function *Client(this: Context) {
 	link.connect();
 	const timer = setInterval(() => this.refresh(() => {
 		if (link.open && welcomed && state) {
-			link.send({type: "version", version: state.version});
+			link.send({type: "version", version: state.version, reach: state.reach});
 		}
 
 		// A connection which has gone quiet is gone, whatever the socket says.

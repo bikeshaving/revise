@@ -118,7 +118,7 @@ strings.
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`
 - `Edit.diff(text1, text2, hint?): Edit` — Compute an edit from two strings.
-- `Edit.createBuilder(value): EditBuilder` — Create a builder for constructing edits operation-by-operation.
+- `Edit.builder(value): EditBuilder` — Create a builder for constructing edits operation-by-operation.
 
 **`EditBuilder`** — Fluent builder for constructing edits:
 `insert(value)`, `retain(length)`, `delete(length)`, `concat(edit)`, `build()`.
@@ -127,13 +127,14 @@ strings.
 
 **`EditHistory`** — Which edits undo and redo take back, as groups of edit
 ids in an `EditableState`'s log. Consecutive simple edits, such as typing,
-go in one group until a checkpoint.
+go in one group until a checkpoint. `EditableState` drives it; you rarely
+need it directly.
 
-- `append(edit, id): void` — Record a local edit with its id in the log. Consecutive simple edits join the current group; complex edits (multiple operations) start a new one.
+- `append(edit, id, mark?): void` — Record a local edit with its id in the log. Consecutive simple edits join the current group; complex edits (multiple operations) start a new one.
 - `checkpoint(): void` — Close the current group.
-- `undo(revert): boolean` and `redo(revert): boolean` — Revert the latest group with `revert(group)`, which returns the id of the reverting edit, or `null` if nothing is left to revert, in which case the next group is tried.
+- `undo(revert): boolean` and `redo(revert): boolean` — Take the latest group back or forward with `revert(group)`, which applies the change and returns `{id, edit, mark}`, or `null` if nothing is left to take back, in which case the next group is tried.
 - `canUndo(): boolean`, `canRedo(): boolean` — Whether there are groups on the stacks.
-- `current`, `undoStack`, `redoStack` — The groups, as arrays of ids.
+- `current`, `undoStack`, `redoStack` — The groups: `{ids, edits, edit, mark}`.
 
 ### `@b9g/revise/keyer.js`
 
@@ -191,21 +192,24 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 - `select(selection)` — Record where the selection is, so that remote edits
   move it from there. `Editable` from `@b9g/crankeditable` does this for
   you; call it yourself if you render the document another way.
-- `undo()` and `redo()` are selective: they take back this copy's own edits
-  where that text is now, and leave everyone else's edits in place. A group
-  with nothing left to undo, such as text someone else has since deleted, is
-  skipped.
+- `undo()` and `redo()` take back this copy's own edits where that text is
+  now, and leave everyone else's in place. Undo sends a revert, which every
+  copy applies: what the edits inserted is hidden, and what they deleted
+  comes back in its place, unless someone else deleted it too. Redo reverts
+  the revert. A group with nothing left to undo, such as text someone else
+  has since deleted, is skipped.
 - `reset(value)` starts a new document, so every copy must reset to the same
   value.
 
 A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
-the latest edits its author had seen, and the parts of a plain `Edit`. It is
-safe to send as JSON.
+the latest edits its author had seen, and the parts of a plain `Edit`. A
+revert is `{id, parents, revert}`, with the ids of the edits it reverts. Both
+are safe to send as JSON.
 
 **Trimming and joining.** A state keeps a log of edits so that it can place
 edits which arrive late, and undo old ones. Once no message still to come
-can be concurrent with the start of the log, and undo can no longer reach
-it, that part can go:
+can be concurrent with the start of the log, and no copy's undo can still
+reach it, that part can go:
 
 - `version: ReplicaVersion` — For each copy, the highest clock of its edits
   which this one has, such as `{alice: 12, bob: 9}`. Safe to send as JSON.

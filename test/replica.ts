@@ -22,16 +22,27 @@ const ri = (n: number) => Math.floor(rnd() * n);
 // there is no log order to maintain, no rewinding and no windowing. Each edit
 // is lifted onto the union string of exactly the edits its author had seen,
 // and then carried over the others one at a time.
+//
+// A revert changes no characters. It makes the edits it reverts inactive,
+// unless it is itself reverted, and a character is visible if the edit which
+// inserted it is active and no active edit deleted it. Which edits are active
+// depends on the set: an author sees the reverts it had seen.
 
 interface Op {
 	id: string;
 	seen: Set<string>;
-	edit: Edit;
+	edit?: Edit;
+	revert?: string[];
 }
 
 interface Union {
 	text: string;
-	hidden: S.Subseq;
+
+	/** For each character, the edit which inserted it, or "" for the base. */
+	owner: string[];
+
+	/** For each character, the edits which deleted it. */
+	dels: string[][];
 }
 
 interface Lifted {
@@ -53,6 +64,14 @@ function pick(text: string, subseq: S.Subseq, included: boolean): string {
 	return result;
 }
 
+function flags(subseq: S.Subseq): boolean[] {
+	const result: boolean[] = [];
+	for (const [length, included] of S.segments(subseq)) {
+		for (let i = 0; i < length; i++) result.push(included);
+	}
+	return result;
+}
+
 function createReference(
 	base: string,
 	ops: Map<string, Op>,
@@ -62,24 +81,75 @@ function createReference(
 	const forms = new Map<string, Lifted>();
 	const problems: string[] = [];
 
-	const apply = (f: Lifted, union: Union): Union => ({
-		text: consolidate(S.complement(f.ins), union.text, f.ins, f.inserted),
-		hidden: S.union(S.expand(union.hidden, f.ins), S.expand(f.del, f.ins)),
-	});
+	const isActiveIn = (id: string, set: Set<string>): boolean => {
+		for (const other of set) {
+			const op = ops.get(other)!;
+			if (op.revert && op.revert.includes(id) && isActiveIn(other, set)) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	/** Which characters of the union string of `set` its document hides. */
+	const hiddenOf = (union: Union, set: Set<string>): S.Subseq => {
+		const hidden: S.Subseq = [];
+		for (let i = 0; i < union.text.length; i++) {
+			const owner = union.owner[i];
+			const visible =
+				(owner === "" || isActiveIn(owner, set)) &&
+				!union.dels[i].some((d) => isActiveIn(d, set));
+			S.pushSegment(hidden, 1, !visible);
+		}
+		return hidden;
+	};
+
+	const apply = (id: string, f: Lifted, union: Union): Union => {
+		const removed = flags(f.del);
+		const owner: string[] = [];
+		const dels: string[][] = [];
+		let i = 0;
+		for (const isNew of flags(f.ins)) {
+			if (isNew) {
+				owner.push(id);
+				dels.push([]);
+			} else {
+				owner.push(union.owner[i]);
+				dels.push(removed[i] ? [...union.dels[i], id] : union.dels[i]);
+				i++;
+			}
+		}
+		return {
+			text: consolidate(S.complement(f.ins), union.text, f.ins, f.inserted),
+			owner,
+			dels,
+		};
+	};
+
+	const same = (a: Union, b: Union) =>
+		a.text === b.text &&
+		JSON.stringify([a.owner, a.dels.map((d) => d.slice().sort())]) ===
+			JSON.stringify([b.owner, b.dels.map((d) => d.slice().sort())]);
 
 	const unionOf = (set: Set<string>): Union => {
 		const k = key(set);
 		const hit = unions.get(k);
 		if (hit) return hit;
-		let union: Union = {text: base, hidden: base.length ? [base.length] : []};
+		let union: Union = {
+			text: base,
+			owner: Array.from(base, () => ""),
+			dels: Array.from(base, () => []),
+		};
 		const before = new Set<string>();
 		for (const id of Array.from(set).sort()) {
-			const f = form(id, before);
-			// Every edit must delete exactly the characters its author deleted.
-			if (pick(union.text, f.del, true) !== f.deleted) {
-				problems.push(`${id} deletes the wrong text`);
+			if (ops.get(id)!.edit) {
+				const f = form(id, before);
+				// Every edit must delete exactly the characters its author deleted.
+				if (pick(union.text, f.del, true) !== f.deleted) {
+					problems.push(`${id} deletes the wrong text`);
+				}
+				union = apply(id, f, union);
 			}
-			union = apply(f, union);
 			before.add(id);
 		}
 		unions.set(k, union);
@@ -94,25 +164,28 @@ function createReference(
 		const op = ops.get(id)!;
 		const have = new Set(op.seen);
 		const start = unionOf(have);
-		const [insAuthor, inserted, delAuthor, deleted] = factor(op.edit);
+		const hidden = hiddenOf(start, have);
+		const [insAuthor, inserted, delAuthor, deleted] = factor(op.edit!);
 		let cur: Lifted = {
-			ins: S.interleave(insAuthor, start.hidden)[0],
+			ins: S.interleave(insAuthor, hidden)[0],
 			inserted,
-			del: S.expand(delAuthor, start.hidden),
+			del: S.expand(delAuthor, hidden),
 			deleted,
 		};
 		for (const m of Array.from(set).sort()) {
 			if (op.seen.has(m)) continue;
+			if (!ops.get(m)!.edit) {
+				// A revert changes no characters.
+				have.add(m);
+				continue;
+			}
 			const from = unionOf(have);
 			const mf = form(m, have);
 			// Stepping by m must reach the union string of `have + m`, or the
 			// replay would depend on the path taken.
-			const stepped = apply(mf, from);
+			const stepped = apply(m, mf, from);
 			const next = unionOf(new Set(have).add(m));
-			if (
-				stepped.text !== next.text ||
-				stepped.hidden.join() !== next.hidden.join()
-			) {
+			if (!same(stepped, next)) {
 				problems.push(`path to ${m} is not canonical`);
 			}
 			// The later id goes first when insertions tie at one position.
@@ -132,7 +205,7 @@ function createReference(
 	return {
 		textOf(set: Set<string>): string {
 			const union = unionOf(set);
-			return pick(union.text, union.hidden, false);
+			return pick(union.text, hiddenOf(union, set), false);
 		},
 		problems,
 	};
@@ -254,25 +327,40 @@ function simulate(
 		const replica = replicas[index];
 		if (rnd() < editChance) {
 			const text = replica.value;
-			let edit: Edit | null;
 			const own = messages.filter((m) => m.id[1] === replica.site);
 			if (messages.length && rnd() < revertChance) {
 				// Undo one or two edits: usually this replica's own, but any edit
 				// can be reverted, including ones this replica has not seen.
 				const from = own.length && rnd() < 0.7 ? own : messages;
-				const ids = [from[ri(from.length)].id, from[ri(from.length)].id];
-				edit = replica.revert(ids.slice(0, 1 + ri(2)));
+				const ids = [from[ri(from.length)].id, from[ri(from.length)].id]
+					.slice(0, 1 + ri(2));
+				const seen = integrated(replica);
+				const expected = replica.reverting(ids);
 				if (replica.value !== text) {
-					return "revert changed the document";
+					return "reverting changed the document";
 				}
-				if (edit && !applies(edit, text)) {
-					return "revert returned an edit which does not apply";
+				const result = replica.revert(ids);
+				if (!result) continue;
+				const {message, edit} = result;
+				if (!applies(edit, text) || edit.apply(text) !== replica.value) {
+					return "revert returned an edit which does not match the change";
 				}
-				// Restored characters repeat ones which were deleted.
+				if (!expected || expected.apply(text) !== replica.value) {
+					return "reverting differs from revert";
+				}
+				ops.set(refId(message.id), {
+					id: refId(message.id),
+					seen,
+					revert: message.revert!.map(refId),
+				});
+				messages.push(message);
+				up[index].push(message);
 				reverted = true;
-			} else {
-				edit = randomEdit(text, fresh);
+				const problem = check(replica, "after revert");
+				if (problem) return problem;
+				continue;
 			}
+			const edit = randomEdit(text, fresh);
 			if (!edit) continue;
 			for (const op of edit.operations()) {
 				if (op.type === "insert") for (const c of op.value) inserted.add(c);
@@ -521,6 +609,7 @@ function connected(value: string): {
 	a: Replica;
 	b: Replica;
 	edit(replica: Replica, edit: Edit | null): ReplicaMessage;
+	revert(replica: Replica, ids: ReplicaId[]): ReplicaMessage;
 	sync(): void;
 } {
 	const a = new Replica("a", value);
@@ -535,6 +624,12 @@ function connected(value: string): {
 			outbox.get(replica)!.push(message);
 			return message;
 		},
+		revert(replica: Replica, ids: ReplicaId[]): ReplicaMessage {
+			const result = replica.revert(ids);
+			Assert.ok(result, "expected something to revert");
+			outbox.get(replica)!.push(result!.message);
+			return result!.message;
+		},
 		sync() {
 			for (const message of outbox.get(a)!.splice(0)) b.receive(message);
 			for (const message of outbox.get(b)!.splice(0)) a.receive(message);
@@ -543,77 +638,77 @@ function connected(value: string): {
 }
 
 test("revert undoes an insertion after a remote edit before it", () => {
-	const {a, b, sync, edit} = connected("hello");
+	const {a, b, sync, edit, revert} = connected("hello");
 	const typed = edit(a, new Edit([5, "", " world", 5]));
 	sync();
 	edit(b, new Edit([0, "", ">> ", 11]));
 	sync();
 	Assert.is(a.value, ">> hello world");
-	edit(a, a.revert([typed.id]));
+	revert(a, [typed.id]);
 	sync();
 	Assert.is(a.value, ">> hello");
 	Assert.is(b.value, ">> hello");
 });
 
 test("revert restores deleted text where it was", () => {
-	const {a, b, sync, edit} = connected("abcdef");
+	const {a, b, sync, edit, revert} = connected("abcdef");
 	const removed = edit(a, new Edit([2, "cd", "", 6]));
 	sync();
 	edit(b, new Edit([0, "", "X", 4, "", "Y", 4]));
 	sync();
 	Assert.is(a.value, "XabefY");
-	edit(a, a.revert([removed.id]));
+	revert(a, [removed.id]);
 	sync();
 	Assert.is(a.value, "XabcdefY");
 	Assert.is(b.value, "XabcdefY");
 });
 
 test("revert does not restore text which another edit also deleted", () => {
-	const {a, b, sync, edit} = connected("abcdef");
+	const {a, b, sync, edit, revert} = connected("abcdef");
 	const removed = edit(a, new Edit([2, "cd", "", 6]));
 	edit(b, new Edit([1, "bc", "", 6]));
 	sync();
 	Assert.is(a.value, "aef");
-	edit(a, a.revert([removed.id]));
+	revert(a, [removed.id]);
 	sync();
 	Assert.is(a.value, "adef");
 	Assert.is(b.value, "adef");
 });
 
 test("revert leaves text which others typed inside a deleted range", () => {
-	const {a, b, sync, edit} = connected("abcd");
+	const {a, b, sync, edit, revert} = connected("abcd");
 	const typed = edit(a, new Edit([2, "", "XYZ", 4]));
 	sync();
 	edit(b, new Edit([3, "", "-", 7]));
 	sync();
 	Assert.is(a.value, "abX-YZcd");
-	edit(a, a.revert([typed.id]));
+	revert(a, [typed.id]);
 	sync();
 	Assert.is(a.value, "ab-cd");
 	Assert.is(b.value, "ab-cd");
 });
 
 test("revert of several edits takes back text which one typed and another deleted", () => {
-	const {a, edit} = connected("xy");
+	const {a, edit, revert} = connected("xy");
 	const first = edit(a, new Edit([1, "", "ab", 2]));
 	const second = edit(a, new Edit([1, "a", "", 4]));
 	Assert.is(a.value, "xby");
-	edit(a, a.revert([first.id, second.id]));
+	revert(a, [first.id, second.id]);
 	Assert.is(a.value, "xy");
 });
 
 test("revert of the revert redoes, and so on", () => {
-	const {a, b, sync, edit} = connected("hello");
+	const {a, b, sync, edit, revert} = connected("hello");
 	const typed = edit(a, new Edit([5, "", " world", 5]));
 	edit(b, new Edit([0, "h", "H", 5]));
 	sync();
-	const undo = edit(a, a.revert([typed.id]));
+	const undo = revert(a, [typed.id]);
 	sync();
 	Assert.is(b.value, "Hello");
-	const redo = edit(a, a.revert([undo.id]));
+	const redo = revert(a, [undo.id]);
 	sync();
 	Assert.is(b.value, "Hello world");
-	edit(a, a.revert([redo.id]));
+	revert(a, [redo.id]);
 	sync();
 	Assert.is(a.value, "Hello");
 	Assert.is(b.value, "Hello");
@@ -648,8 +743,8 @@ test("revert of the latest edit with nothing concurrent is its inverse", () => {
 			last = replica.edit(edit);
 		}
 		if (!last) continue;
-		const undo = replica.revert([last.id]);
-		Assert.is(undo ? undo.apply(replica.value) : replica.value, before);
+		replica.revert([last.id]);
+		Assert.is(replica.value, before);
 	}
 });
 
@@ -749,21 +844,24 @@ function simulateTrim(
 		const roll = rnd();
 		if (roll < 0.35) {
 			const text = trimming[i].value;
-			let edit: Edit | null;
 			const recent = messages.filter((m) => madeAt.get(m)! > lastTrim[i]);
 			if (recent.length && rnd() < 0.2) {
 				const ids = [recent[ri(recent.length)].id];
-				edit = trimming[i].revert(ids);
+				const result = trimming[i].revert(ids);
 				const other = keeping[i].revert(ids);
-				if (JSON.stringify(edit?.parts) !== JSON.stringify(other?.parts)) {
+				if (JSON.stringify(result) !== JSON.stringify(other)) {
 					return [
 						"revert differs from the replica which keeps everything",
 						trimmed,
 					];
 				}
-			} else {
-				edit = randomEdit(text, fresh);
+				if (result) {
+					messages.push(result.message);
+					madeAt.set(result.message, step);
+				}
+				continue;
 			}
+			const edit = randomEdit(text, fresh);
 			if (!edit) continue;
 			const message = trimming[i].edit(edit);
 			if (JSON.stringify(message) !== JSON.stringify(keeping[i].edit(edit))) {
@@ -797,7 +895,31 @@ function simulateTrim(
 				if (j !== i) others[String(j)] = report;
 			});
 			const size = trimming[i].size;
-			const count = trimming[i].trim(others);
+			// Nothing which some replica may still revert can go, nor what a
+			// revert it may revert reverts in turn.
+			const byKey = new Map(messages.map((m) => [refId(m.id), m]));
+			const reach = Math.min(...lastTrim);
+			let keep: ReplicaId | undefined;
+			// Reverts still on their way to some replica count too: each report
+			// would carry how far back its replica could still revert, as of
+			// the edits it covers.
+			const stack = messages.filter(
+				(m) =>
+					madeAt.get(m)! > reach ||
+					(m.revert && trimming.some((other) => !other.has(m.id))),
+			);
+			const visited = new Set<ReplicaMessage>();
+			while (stack.length) {
+				const m = stack.pop()!;
+				if (visited.has(m)) continue;
+				visited.add(m);
+				if (!keep || refId(m.id) < refId(keep)) keep = m.id;
+				for (const id of m.revert ?? []) {
+					const target = byKey.get(refId(id));
+					if (target) stack.push(target);
+				}
+			}
+			const count = trimming[i].trim(others, keep);
 			if (trimming[i].size !== size - count) {
 				return ["trim returned the wrong count", trimmed];
 			}
@@ -842,7 +964,8 @@ test("trimming and joining from snapshots change nothing", () => {
 		if (problem) Assert.unreachable(`run ${r}: ${problem}`);
 		total += trimmed;
 	}
-	Assert.ok(total > 1000, `only ${total} edits were trimmed`);
+	// Edits which some replica could still revert, and reverts of them, stay.
+	Assert.ok(total > 400, `only ${total} edits were trimmed`);
 });
 
 test("trim discards what every replica has, up to a checkpoint", () => {

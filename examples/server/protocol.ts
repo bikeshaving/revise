@@ -9,13 +9,14 @@
  * connection which has stopped replying as a lost connection.
  */
 import type {
+	ReplicaId,
 	ReplicaMessage,
 	ReplicaSnapshot,
 	ReplicaVersion,
 } from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;
 
 /**
  * The first message on every connection is a hello. A new client sends no
@@ -24,13 +25,22 @@ export const PROTOCOL = 2;
  * is sent what it missed.
  */
 export type ToServer =
-	{type: "hello"; protocol: number; id?: string; version?: ReplicaVersion} |
+	{
+		type: "hello";
+		protocol: number;
+		id?: string;
+		version?: ReplicaVersion;
+		reach?: ReplicaId;
+	} |
 
 	/** An edit made by the client: sent once, and again after a reconnect. */
 	{type: "edit"; message: ReplicaMessage} |
 
-	/** What the client has integrated. */
-	{type: "version"; version: ReplicaVersion};
+	/**
+	 * What the client has integrated, and the oldest edit its undo could
+	 * still revert, which the server must keep.
+	 */
+	{type: "version"; version: ReplicaVersion; reach?: ReplicaId};
 
 export type ToClient =
 	{type: "welcome"; id: string; snapshot: ReplicaSnapshot} |

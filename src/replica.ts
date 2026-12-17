@@ -7,6 +7,12 @@ const _log = Symbol.for("Replica._log");
 const _order = Symbol.for("Replica._order");
 const _sites = Symbol.for("Replica._sites");
 const _entry = Symbol.for("Replica._entry");
+const _link = Symbol.for("Replica._link");
+const _segmentsFor = Symbol.for("Replica._segmentsFor");
+const _windowStart = Symbol.for("Replica._windowStart");
+const _revertedAfter = Symbol.for("Replica._revertedAfter");
+const _preview = Symbol.for("Replica._preview");
+const _adopt = Symbol.for("Replica._adopt");
 const _heads = Symbol.for("Replica._heads");
 const _waiting = Symbol.for("Replica._waiting");
 const _version = Symbol.for("Replica._version");
@@ -45,7 +51,15 @@ export interface ReplicaMessage {
 	parents: ReplicaId[];
 
 	/** The parts of an Edit against the author's document at the time. */
-	edit: Array<string | number>;
+	edit?: Array<string | number>;
+
+	/**
+	 * For a revert, which has no `edit`: the edits it reverts. Reverting an edit
+	 * takes back its effect where its characters are now: what it inserted is
+	 * hidden, and what it deleted comes back, unless another edit deleted it
+	 * too. Reverting a revert redoes the edits it had reverted.
+	 */
+	revert?: ReplicaId[];
 }
 
 /**
@@ -77,7 +91,8 @@ export interface ReplicaSnapshot {
 	log: Array<{
 		id: ReplicaId;
 		parents: ReplicaId[];
-		edit: Array<string | number>;
+		edit?: Array<string | number>;
+		revert?: ReplicaId[];
 		applied: Array<string | number>;
 	}>;
 	waiting: ReplicaMessage[];
@@ -115,10 +130,25 @@ class Successor implements Seen {
 	}
 }
 
+/** A union string rebuilt from log position `k`, with the edits `keep` kept live. */
+interface Rebuilt {
+	k: number;
+	keep: (entry: Entry) => boolean;
+	segments: Segment[];
+}
+
 interface Entry {
 	id: ReplicaId;
 	parents: ReplicaId[];
-	edit: Edit;
+
+	/** The edit, against its author's document; null for a revert. */
+	edit: Edit | null;
+
+	/** For a revert, the edits it reverts. */
+	reverts: Entry[] | null;
+
+	/** The reverts of this edit. It is active unless one of them is. */
+	revertedBy: Entry[] | null;
 
 	/** For each site, the highest clock from that site which this edit has seen. */
 	seen: Seen;
@@ -185,6 +215,90 @@ export function compareIds(a: ReplicaId, b: ReplicaId): number {
 
 function hasSeen(seen: Seen, entry: Entry): boolean {
 	return (seen.get(entry.id[1]) ?? 0) >= entry.id[0];
+}
+
+/** Whether an edit is in effect: no revert of it is, other than `absent`. */
+function isActive(entry: Entry, absent?: Entry): boolean {
+	if (entry === absent) {
+		return false;
+	} else if (entry.revertedBy !== null) {
+		for (const revert of entry.revertedBy) {
+			if (isActive(revert, absent)) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+/** Whether an edit was in effect for an author who had seen `seen`. */
+function isActiveIn(entry: Entry, seen: Seen): boolean {
+	if (entry.revertedBy !== null) {
+		for (const revert of entry.revertedBy) {
+			if (hasSeen(seen, revert) && isActiveIn(revert, seen)) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+/** Whether a run is in the document, as if `absent` had not happened. */
+function isVisible(segment: Segment, absent?: Entry): boolean {
+	if (
+		segment.dead || (segment.ins !== null && !isActive(segment.ins, absent))
+	) {
+		return false;
+	} else if (segment.dels !== null) {
+		for (const entry of segment.dels) {
+			if (isActive(entry, absent)) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+/** Whether a run was in the document of an author who had seen `seen`. */
+function isVisibleIn(segment: Segment, seen: Seen): boolean {
+	if (
+		segment.dead ||
+		(segment.ins !== null &&
+			!(hasSeen(seen, segment.ins) && isActiveIn(segment.ins, seen)))
+	) {
+		return false;
+	} else if (segment.dels !== null) {
+		for (const entry of segment.dels) {
+			if (hasSeen(seen, entry) && isActiveIn(entry, seen)) {
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+/**
+ * The edits whose being in effect a revert of `targets` can change: the
+ * targets, and the targets of any of them which are reverts, and so on.
+ */
+function closure(targets: Entry[]): Set<Entry> {
+	const result = new Set<Entry>();
+	const stack = targets.slice();
+	while (stack.length) {
+		const entry = stack.pop()!;
+		if (!result.has(entry)) {
+			result.add(entry);
+			if (entry.reverts !== null) {
+				stack.push(...entry.reverts);
+			}
+		}
+	}
+
+	return result;
 }
 
 /** The index of the first of one site's entries with a clock after `clock`. */
@@ -273,7 +387,7 @@ function lift(
 	// author's nth character it sits immediately behind that character.
 	let i = 0;
 	let offset = 0;
-	for (const op of entry.edit.operations()) {
+	for (const op of entry.edit!.operations()) {
 		if (op.type === "insert") {
 			if (offset > 0) {
 				split(segments, i++, offset);
@@ -289,7 +403,7 @@ function lift(
 						break;
 					}
 
-					if (want && segment.dels === null) {
+					if (want && isVisible(segment)) {
 						pass(segment.text.length, false);
 					}
 				}
@@ -316,25 +430,9 @@ function lift(
 			}
 
 			let segment = segments[i];
-			let visible: boolean;
-			if (segment.dead) {
-				visible = false;
-			} else if (all) {
-				visible = segment.dels === null;
-			} else {
-				visible = segment.ins === null || hasSeen(seen, segment.ins);
-				if (visible && segment.dels !== null) {
-					for (const other of segment.dels) {
-						if (hasSeen(seen, other)) {
-							visible = false;
-							break;
-						}
-					}
-				}
-			}
-
+			const visible = all ? isVisible(segment) : isVisibleIn(segment, seen);
 			if (!visible) {
-				if (want && !segment.dead && segment.dels === null) {
+				if (want && isVisible(segment)) {
 					pass(segment.text.length, false);
 				}
 
@@ -345,7 +443,7 @@ function lift(
 			const size = Math.min(n, segment.text.length - offset);
 			n -= size;
 			if (!deleting) {
-				if (want && segment.dels === null) {
+				if (want && isVisible(segment)) {
 					pass(size, false);
 				}
 
@@ -368,16 +466,12 @@ function lift(
 				split(segments, i, size);
 			}
 
-			if (segment.dels === null) {
-				if (want) {
-					pass(size, true);
-					deleted += segment.text;
-				}
-
-				segment.dels = [entry];
-			} else {
-				segment.dels = [...segment.dels, entry];
+			if (want && isVisible(segment)) {
+				pass(size, true);
+				deleted += segment.text;
 			}
+
+			segment.dels = segment.dels === null ? [entry] : [...segment.dels, entry];
 
 			i++;
 		}
@@ -406,12 +500,23 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 	const result: Segment[] = [];
 	let last: Segment | undefined;
 	for (const segment of segments) {
+		// What is folded stays as it is now: an edit which has been reverted
+		// keeps its characters hidden, and its deletions undone.
 		if (segment.ins !== null && entries.has(segment.ins)) {
-			segment.ins = null;
+			if (isActive(segment.ins)) {
+				segment.ins = null;
+			} else {
+				segment.dead = true;
+			}
 		}
 
 		if (segment.dels !== null && segment.dels.some((e) => entries.has(e))) {
-			segment.dead = true;
+			if (segment.dels.some((e) => entries.has(e) && isActive(e))) {
+				segment.dead = true;
+			} else {
+				const dels = segment.dels.filter((e) => !entries.has(e));
+				segment.dels = dels.length ? dels : null;
+			}
 		}
 
 		if (segment.dead) {
@@ -454,33 +559,26 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 }
 
 /**
- * The change which `added` makes to this replica's document, read from a
- * union string in which no edit has seen it.
+ * The change which `added` makes to this replica's document: from the
+ * document as if it had not happened to the document with it.
  */
 function changeOf(segments: Segment[], added: Entry): Edit {
 	const insertSeq: S.Subseq = [];
 	const deleteSeq: S.Subseq = [];
 	let inserted = "";
 	let deleted = "";
-	for (const {text, ins, dels, dead} of segments) {
-		if (dead) {
-			continue;
-		} else if (ins === added) {
-			S.pushSegment(insertSeq, text.length, true);
-			inserted += text;
-			continue;
-		}
-
-		const deleting = dels !== null && dels.includes(added);
-		if (dels !== null && dels.length > (deleting ? 1 : 0)) {
-			// Another edit had already deleted it.
-			continue;
-		}
-
-		S.pushSegment(insertSeq, text.length, false);
-		S.pushSegment(deleteSeq, text.length, deleting);
-		if (deleting) {
-			deleted += text;
+	for (const segment of segments) {
+		const before = isVisible(segment, added);
+		const after = isVisible(segment);
+		if (after && !before) {
+			S.pushSegment(insertSeq, segment.text.length, true);
+			inserted += segment.text;
+		} else if (before) {
+			S.pushSegment(insertSeq, segment.text.length, false);
+			S.pushSegment(deleteSeq, segment.text.length, !after);
+			if (!after) {
+				deleted += segment.text;
+			}
 		}
 	}
 
@@ -585,7 +683,7 @@ export class Replica {
 		if (this[_value] === null) {
 			let value = "";
 			for (const segment of this[_segments]) {
-				if (segment.dels === null) {
+				if (isVisible(segment)) {
 					value += segment.text;
 				}
 			}
@@ -635,7 +733,9 @@ export class Replica {
 			replica[_order].push({
 				id,
 				parents,
-				edit: new Edit(edit),
+				edit: edit ? new Edit(edit) : null,
+				reverts: null,
+				revertedBy: null,
 				seen: undefined!,
 				applied: new Edit(applied),
 				live: false,
@@ -648,8 +748,13 @@ export class Replica {
 			.slice().sort((a, b) => compareIds(a.id, b.id));
 
 		// An edit comes after its parents in the order they were integrated.
-		for (const entry of replica[_order]) {
+		for (let i = 0; i < replica[_order].length; i++) {
+			const entry = replica[_order][i];
 			entry.seen = replica[_seenOf](entry.id, entry.parents);
+			const targets = snapshot.log[i].revert;
+			if (targets) {
+				replica[_link](entry, targets);
+			}
 		}
 
 		for (const entry of replica[_log]) {
@@ -752,23 +857,40 @@ export class Replica {
 				break;
 			}
 
-			const [clock, site] = this[_log][k].id;
-			let everywhere = true;
-			for (const covered of known.values()) {
-				if ((covered.get(site) ?? 0) < clock) {
-					everywhere = false;
-					break;
+			// Trimming fixes whether an edit is in effect, so every replica must
+			// have its reverts too, and theirs, or an edit still to come could
+			// see it differently.
+			const isEverywhere = (entry: Entry): boolean => {
+				const [clock, site] = entry.id;
+				for (const covered of known.values()) {
+					if ((covered.get(site) ?? 0) < clock) {
+						return false;
+					}
 				}
-			}
 
-			if (!everywhere) {
+				return entry.revertedBy === null ||
+					entry.revertedBy.every(isEverywhere);
+			};
+
+			if (!isEverywhere(this[_log][k])) {
 				break;
 			}
 
 			k++;
 		}
 
-		k = this[_checkpointBefore](k);
+		// An edit goes only with its reverts, which come after it: a revert
+		// whose edit is gone could not be replayed.
+		for (let cut = -1; cut !== k;) {
+			cut = k = this[_checkpointBefore](k);
+			for (let i = 0; i < k; i++) {
+				if (this[_revertedAfter](this[_log][i], k)) {
+					k = i;
+					break;
+				}
+			}
+		}
+
 		if (k === 0) {
 			return 0;
 		}
@@ -841,7 +963,9 @@ export class Replica {
 			log: this[_order].map((entry) => ({
 				id: entry.id,
 				parents: entry.parents,
-				edit: entry.edit.parts.slice(),
+				...(entry.edit
+					? {edit: entry.edit.parts.slice()}
+					: {revert: entry.reverts!.map((target) => target.id)}),
 				applied: entry.applied.parts.slice(),
 			})),
 			waiting: this[_waiting].slice(),
@@ -902,76 +1026,199 @@ export class Replica {
 	}
 
 	/**
-	 * Computes an edit which undoes the given edits in the current document,
-	 * leaving every other edit in place. It does not change the document:
-	 * pass the result to `edit()` to apply it and send it.
+	 * Reverts the given edits: takes back their effect where their characters
+	 * are now, leaving every other edit in place. What they inserted is
+	 * hidden, and what they deleted comes back where it was, unless another
+	 * edit deleted it too. Any edit can be reverted, this replica's own or
+	 * another's.
 	 *
-	 * Characters which the given edits inserted, and which are still there,
-	 * are deleted. Characters which they deleted are inserted again where
-	 * they were, unless another edit deleted them too, or the given edits had
-	 * inserted them in the first place.
+	 * Returns the message to send, and the change to this replica's document,
+	 * or null if there was nothing left to take back. To redo, revert the
+	 * revert.
 	 *
-	 * Returns null if there is nothing left to undo. To redo, revert the edit
-	 * which did the undoing.
+	 * `change`, if given, is what the revert changes in the document, known
+	 * some other way, such as from an undo history with nothing else since.
+	 * It saves rebuilding the union string to work it out. It must be right.
 	 */
-	revert(ids: ReplicaId[]): Edit | null {
-		const keys = new Set<Entry>();
-		let first: Entry | undefined;
-		let live = true;
+	revert(
+		ids: ReplicaId[],
+		change?: Edit,
+	): {message: ReplicaMessage; edit: Edit} | null {
+		const known = change !== undefined && !this[_live].length;
+		let rebuilt: Rebuilt | undefined;
+		if (known) {
+			if (
+				!change.operations().some((op) => op.type !== "retain") ||
+				!ids.some((id) => this[_entry](id))
+			) {
+				return null;
+			}
+		} else {
+			const preview = this[_preview](ids);
+			if (!preview) {
+				return null;
+			}
+
+			rebuilt = preview.rebuilt;
+		}
+
+		const message: ReplicaMessage = {
+			id: [this[_clock] + 1, this.site],
+			parents: Array.from(this[_heads].values()),
+			revert: ids.filter((id) => this[_entry](id)),
+		};
+		const edit = this[_integrate](message, known ? change : undefined, rebuilt);
+		return {message, edit};
+	}
+
+	/**
+	 * The change which reverting the given edits would make, without making
+	 * it, or null if there is nothing left of them to take back.
+	 */
+	reverting(ids: ReplicaId[]): Edit | null {
+		const preview = this[_preview](ids);
+		return preview && preview.change;
+	}
+
+	/**
+	 * The change which reverting the given edits would make, and the union
+	 * string rebuilt to work it out, if it had to be, which serves for the
+	 * revert itself.
+	 */
+	[_preview](ids: ReplicaId[]): {change: Edit; rebuilt?: Rebuilt} | null {
+		const targets: Entry[] = [];
 		for (const id of ids) {
 			const entry = this[_entry](id);
-			if (entry) {
-				keys.add(entry);
-				live = live && entry.live;
-				if (!first || compareIds(entry.id, first.id) < 0) {
-					first = entry;
+			if (entry && !targets.includes(entry)) {
+				targets.push(entry);
+			}
+		}
+
+		if (!targets.length) {
+			return null;
+		}
+
+		// A revert which is not in the log, linked to its targets for now.
+		const probe: Entry = {
+			id: [this[_clock] + 1, this.site],
+			parents: [],
+			edit: null,
+			reverts: null,
+			revertedBy: null,
+			seen: new Map<string, number>(),
+			applied: undefined!,
+			live: true,
+		};
+		this[_link](probe, targets.map((target) => target.id));
+		try {
+			const rebuilt = this[_segmentsFor](closure(targets));
+			const change = changeOf(
+				rebuilt ? rebuilt.segments : this[_segments],
+				probe,
+			);
+			return change.operations().some((op) => op.type !== "retain")
+				? {change, rebuilt}
+				: null;
+		} finally {
+			for (const target of targets) {
+				const others = target.revertedBy!.filter((other) => other !== probe);
+				target.revertedBy = others.length ? others : null;
+			}
+		}
+	}
+
+	/** Whether a revert of `entry`, or of one of its reverts, is at or after `k`. */
+	[_revertedAfter](entry: Entry, k: number): boolean {
+		if (entry.revertedBy !== null) {
+			for (const revert of entry.revertedBy) {
+				if (this[_indexOf](revert.id) >= k || this[_revertedAfter](revert, k)) {
+					return true;
 				}
+			}
+		}
+
+		return false;
+	}
+
+	/** Records that `entry` reverts the edits with the given ids. */
+	[_link](entry: Entry, ids: ReplicaId[]): void {
+		const targets: Entry[] = [];
+		for (const id of ids) {
+			const target = this[_entry](id);
+			if (target && !targets.includes(target)) {
+				targets.push(target);
+				target.revertedBy = target.revertedBy === null
+					? [entry]
+					: [...target.revertedBy, entry];
+			}
+		}
+
+		entry.reverts = targets;
+	}
+
+	/**
+	 * A union string which marks the characters of every edit in `entries`:
+	 * the one at hand, if it does, or one rebuilt from far enough back.
+	 */
+	[_segmentsFor](entries: Set<Entry>): Rebuilt | undefined {
+		if (Array.from(entries).every((entry) => entry.live)) {
+			return undefined;
+		}
+
+		// The rebuilt union string starts as plain text, so it has to start
+		// before every one of the edits, live or not.
+		let first: Entry | undefined;
+		for (const entry of entries) {
+			if (!first || compareIds(entry.id, first.id) < 0) {
+				first = entry;
 			}
 		}
 
 		if (!first) {
-			return null;
+			return undefined;
 		}
 
-		// The union string at hand will do if it still marks the characters
-		// of every one of the edits. The characters it has dropped were
-		// deleted by some other edit, and are not restored in any case.
-		const segments = live
-			? this[_segments]
-			: this[_rebuild](
-				this[_checkpointBefore](this[_indexOf](first.id)),
-				(entry) => keys.has(entry),
-			);
+		const k = this[_windowStart](
+			this[_checkpointBefore](this[_indexOf](first.id)),
+		);
+		const left: Entry[] = [];
+		const segments = this[_rebuild](
+			k,
+			(entry) => entries.has(entry),
+			undefined,
+			left,
+		);
+		const live = new Set(left);
+		return {
+			k,
+			keep: (entry) => entries.has(entry) || live.has(entry),
+			segments,
+		};
+	}
 
-		// Against the current document, with the restored characters treated
-		// as insertions.
-		const insertSeq: S.Subseq = [];
-		const deleteSeq: S.Subseq = [];
-		let restored = "";
-		let removed = "";
-		for (const {text, ins, dels, dead} of segments) {
-			if (dead) {
-				continue;
-			}
-
-			const own = ins !== null && keys.has(ins);
-			if (dels === null) {
-				S.pushSegment(insertSeq, text.length, false);
-				S.pushSegment(deleteSeq, text.length, own);
-				if (own) {
-					removed += text;
+	/**
+	 * The latest checkpoint at or before `k` from which every revert in the
+	 * log after it can be replayed: the edits whose being in effect it changes
+	 * come after it too.
+	 */
+	[_windowStart](k: number): number {
+		for (;;) {
+			let earliest = k;
+			for (let i = k; i < this[_log].length; i++) {
+				const entry = this[_log][i];
+				if (entry.reverts !== null) {
+					for (const target of closure(entry.reverts)) {
+						earliest = Math.min(earliest, this[_indexOf](target.id));
+					}
 				}
-			} else if (!own && dels.every((entry) => keys.has(entry))) {
-				S.pushSegment(insertSeq, text.length, true);
-				restored += text;
 			}
-		}
 
-		if (!restored && !removed) {
-			return null;
-		}
+			if (earliest >= k) {
+				return k;
+			}
 
-		return synthesize(insertSeq, restored, deleteSeq, removed);
+			k = this[_checkpointBefore](earliest);
+		}
 	}
 
 	/**
@@ -1017,12 +1264,14 @@ export class Replica {
 		return new Successor(seen, id[1], id[0]);
 	}
 
-	[_integrate](message: ReplicaMessage): Edit {
+	[_integrate](message: ReplicaMessage, known?: Edit, rebuilt?: Rebuilt): Edit {
 		const {id, parents} = message;
 		const entry: Entry = {
 			id,
 			parents,
-			edit: new Edit(message.edit),
+			edit: message.edit ? new Edit(message.edit) : null,
+			reverts: null,
+			revertedBy: null,
 			seen: this[_seenOf](id, parents),
 			applied: undefined!,
 			live: true,
@@ -1081,10 +1330,42 @@ export class Replica {
 			}
 		}
 
+		if (message.revert) {
+			this[_link](entry, message.revert);
+		}
+
 		let change: Edit;
-		if (direct) {
+		if (known) {
+			// Nothing is live, so the union string is the document, apart from
+			// where deleted text was: the change applies to it as it stands,
+			// and the revert is folded at once.
+			const plain: Entry = {...entry, reverts: null, edit: known};
+			lift(this[_segments], plain, true);
+			this[_segments] = fold(this[_segments], new Set([plain]));
+			change = known;
+			entry.live = false;
+			if ((this[_folded].get(id[1]) ?? 0) < id[0]) {
+				this[_folded].set(id[1], id[0]);
+			}
+		} else if (rebuilt) {
+			const {k, keep, segments} = rebuilt;
+			change = this[_adopt](
+				k,
+				(other) => other === entry || keep(other),
+				segments,
+				entry,
+			);
+		} else if (entry.reverts !== null) {
+			const affected = closure(entry.reverts);
+			if (Array.from(affected).every((other) => other.live)) {
+				change = changeOf(this[_segments], entry);
+				this[_live].push(entry);
+			} else {
+				change = this[_replay](position, entry);
+			}
+		} else if (direct) {
 			lift(this[_segments], entry, true);
-			change = entry.edit;
+			change = entry.edit!;
 			this[_live].push(entry);
 		} else if (this[_isStale](entry)) {
 			change = this[_replay](position, entry);
@@ -1165,9 +1446,14 @@ export class Replica {
 		}
 
 		const pinned = this[_pinned]();
+		// An edit which has been reverted can be folded, fixing whether it is
+		// in effect, once no replica could still be missing a revert of it.
+		const settled = (entry: Entry): boolean =>
+			(!entry.live || !pinned(entry)) &&
+			(entry.revertedBy === null || entry.revertedBy.every(settled));
 		const folding = new Set<Entry>();
 		for (const entry of this[_live]) {
-			if (!pinned(entry)) {
+			if (settled(entry)) {
 				const [clock, site] = entry.id;
 				entry.live = false;
 				folding.add(entry);
@@ -1262,6 +1548,7 @@ export class Replica {
 		k: number,
 		keep: (entry: Entry) => boolean,
 		added?: Entry,
+		left?: Entry[],
 	): Segment[] {
 		const window = this[_log].slice(k);
 		const size = window.length;
@@ -1297,12 +1584,9 @@ export class Replica {
 			}
 		}
 
-		let segments: Segment[] = text
-			? [{text, ins: null, dels: null, dead: false}]
-			: [];
-		const folding = new Set<Entry>();
+		// The step after which each edit has been seen by every edit after it.
+		const seenBy: number[] = [];
 		for (let i = 0; i < size; i++) {
-			lift(segments, window[i], false);
 			for (const queue of queues.values()) {
 				const floor = queue.floors[i + 1];
 				while (queue.head < queue.indexes.length) {
@@ -1312,15 +1596,62 @@ export class Replica {
 					}
 
 					queue.head++;
-					if (!keep(window[index])) {
-						folding.add(window[index]);
-					}
+					seenBy[index] = i;
+				}
+			}
+		}
+
+		// The step after which each edit is folded, or none if it stays live.
+		// An edit which has been reverted waits for its reverts, which come
+		// after it: folding it fixes whether it is in effect, so an edit which
+		// had not seen one of them would see it wrong, unless that revert is
+		// folded too, so that the edit is replayed.
+		const positions = new Map<Entry, number>();
+		for (let i = 0; i < size; i++) {
+			positions.set(window[i], i);
+		}
+
+		const steps: number[] = [];
+		const buckets = new Map<number, Entry[]>();
+		for (let j = size - 1; j >= 0; j--) {
+			const entry = window[j];
+			let step = keep(entry) ? Infinity : seenBy[j];
+			if (entry.revertedBy !== null) {
+				for (const revert of entry.revertedBy) {
+					const position = positions.get(revert);
+					step = Math.max(
+						step,
+						position === undefined ? Infinity : steps[position],
+					);
 				}
 			}
 
-			if (folding.size) {
-				segments = fold(segments, folding);
-				folding.clear();
+			steps[j] = step;
+			if (step === Infinity) {
+				if (left && !keep(entry)) {
+					left.push(entry);
+				}
+			} else {
+				let bucket = buckets.get(step);
+				if (!bucket) {
+					buckets.set(step, (bucket = []));
+				}
+
+				bucket.push(entry);
+			}
+		}
+
+		let segments: Segment[] = text
+			? [{text, ins: null, dels: null, dead: false}]
+			: [];
+		for (let i = 0; i < size; i++) {
+			if (window[i].edit !== null) {
+				lift(segments, window[i], false);
+			}
+
+			const bucket = buckets.get(i);
+			if (bucket) {
+				segments = fold(segments, new Set(bucket));
 			}
 		}
 
@@ -1333,12 +1664,36 @@ export class Replica {
 	 */
 	[_replay](position: number, added: Entry): Edit {
 		const pinned = this[_pinned]();
-		const k = this[_checkpointBefore](position);
-		this[_segments] = this[_rebuild](
+		// The edits whose being in effect `added` changes stay live, so that
+		// its change can be read from the union string.
+		const affected = added.reverts === null
+			? new Set<Entry>()
+			: closure(added.reverts);
+		const keep = (entry: Entry): boolean =>
+			entry === added || affected.has(entry) || pinned(entry);
+		const k = this[_windowStart](this[_checkpointBefore](position));
+		const left: Entry[] = [];
+		const segments = this[_rebuild](k, keep, added, left);
+		const live = new Set(left);
+		return this[_adopt](
 			k,
-			(entry) => entry === added || pinned(entry),
+			(entry) => keep(entry) || live.has(entry),
+			segments,
 			added,
 		);
+	}
+
+	/**
+	 * Takes a union string rebuilt from position `k`, in which the edits which
+	 * `keep` says stayed live, and returns the change which `added` made.
+	 */
+	[_adopt](
+		k: number,
+		keep: (entry: Entry) => boolean,
+		segments: Segment[],
+		added: Entry,
+	): Edit {
+		this[_segments] = segments;
 
 		// The edits which stayed live in the rebuilt union string. Live edits
 		// from before the checkpoint are not in it.
@@ -1349,7 +1704,7 @@ export class Replica {
 		this[_live] = [];
 		for (let i = k; i < this[_log].length; i++) {
 			const entry = this[_log][i];
-			if (entry === added || pinned(entry)) {
+			if (keep(entry)) {
 				entry.live = true;
 				this[_live].push(entry);
 			}
