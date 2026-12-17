@@ -3,13 +3,13 @@ import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
 
-function getLineAt(val: string, pos: number) {
+function getLineAt(val: string, pos: number): {start: number; end: number} {
 	const start = val.lastIndexOf("\n", pos - 1) + 1;
 	const end = val.indexOf("\n", pos);
 	return {start, end: end === -1 ? val.length : end};
 }
 
-function* BlockquoteEditable(this: Context) {
+function *BlockquoteEditable(this: Context) {
 	const state = new EditableState({
 		value: `> To be, or not to be, that is the question—
 > Whether 'tis nobler in the mind to suffer
@@ -26,10 +26,11 @@ Hamlet, Act 3, Scene 1
 					contenteditable="true"
 					spellcheck={false}
 					onkeydown={(ev: KeyboardEvent) => {
-						if (ev.isComposing || ev.shiftKey || ev.ctrlKey || ev.metaKey) return;
-						const area = (ev.currentTarget as HTMLElement).closest(
-							"content-area",
-						) as any;
+						if (
+							ev.isComposing || ev.shiftKey || ev.ctrlKey || ev.metaKey
+						) return;
+						const area =
+							(ev.currentTarget as HTMLElement).closest("content-area") as any;
 						const pos = area.selectionStart;
 						if (pos !== area.selectionEnd) return;
 						const val = state.value;
@@ -39,43 +40,40 @@ Hamlet, Act 3, Scene 1
 						if (ev.key === "Enter") {
 							ev.preventDefault();
 							if (line === "> ") {
-								state.setValue(
-									val.slice(0, start) + val.slice(start + 2),
-									"user",
-								);
+								this.refresh(() => {
+									state.setValue(
+										val.slice(0, start) + val.slice(start + 2),
+										"user",
+									);
+								});
 							} else {
-								state.setValue(
-									val.slice(0, pos) +
-										"\n> " +
-										val.slice(pos),
-									"user",
-								);
-								this.refresh();
+								this.refresh(() => {
+									state.setValue(
+										val.slice(0, pos) + "\n> " + val.slice(pos),
+										"user",
+									);
+								});
 								area.setSelectionRange(pos + 3, pos + 3);
-								return;
 							}
 						} else if (ev.key === "Backspace") {
 							if (line === "> ") {
 								ev.preventDefault();
-								state.setValue(
-									val.slice(0, start) +
-										val.slice(start + 2),
-									"user",
-								);
+								this.refresh(() => {
+									state.setValue(
+										val.slice(0, start) + val.slice(start + 2),
+										"user",
+									);
+								});
 							} else if (pos === start + 2) {
 								ev.preventDefault();
-								state.setValue(
-									val.slice(0, Math.max(0, start - 1)) +
-										val.slice(start + 2),
-									"user",
-								);
-							} else {
-								return;
+								this.refresh(() => {
+									state.setValue(
+										val.slice(0, Math.max(0, start - 1)) + val.slice(start + 2),
+										"user",
+									);
+								});
 							}
-						} else {
-							return;
 						}
-						this.refresh();
 					}}
 				>
 					{lines.map((line) => {
@@ -97,9 +95,7 @@ Hamlet, Act 3, Scene 1
 								</div>
 							);
 						}
-						return (
-							<div key={key}>{line || <br />}</div>
-						);
+						return (<div key={key}>{line || <br />}</div>);
 					})}
 				</div>
 			</Editable>

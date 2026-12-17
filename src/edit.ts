@@ -93,6 +93,115 @@ export class Edit {
 		return text;
 	}
 
+	static builder(value = ""): EditBuilder {
+		let index = 0;
+		let inserted = "";
+		let deleted = "";
+		const insertSeq: Subseq = [];
+		const deleteSeq: Subseq = [];
+
+		return {
+			retain(length: number) {
+				if (value != null && value !== "") {
+					length = Math.min(value.length - index, length);
+				}
+
+				if (length > 0) {
+					index += length;
+					S.pushSegment(insertSeq, length, false);
+					S.pushSegment(deleteSeq, length, false);
+				}
+				return this;
+			},
+
+			delete(length: number) {
+				if (value != null && value !== "") {
+					length = Math.min(value.length - index, length);
+					deleted += value.slice(index, index + length);
+				}
+				// When no text is provided, deletion is tracked as empty string
+
+				index += length;
+				S.pushSegment(insertSeq, length, false);
+				S.pushSegment(deleteSeq, length, true);
+				return this;
+			},
+
+			insert(value: string) {
+				S.pushSegment(insertSeq, value.length, true);
+				inserted += value;
+				return this;
+			},
+
+			concat(edit: Edit) {
+				const ops = edit.operations();
+				for (const op of ops) {
+					switch (op.type) {
+						case "delete":
+							this.delete(op.end - op.start);
+							break;
+						case "insert":
+							this.insert(op.value);
+							break;
+						case "retain":
+							this.retain(op.end - op.start);
+							break;
+					}
+				}
+
+				if (value != null && index > value.length) {
+					throw new RangeError("Edit is longer than original value");
+				}
+
+				return this;
+			},
+
+			build(): Edit {
+				if (value != null && index < value.length) {
+					S.pushSegment(insertSeq, value.length - index, false);
+					S.pushSegment(deleteSeq, value.length - index, false);
+				}
+
+				return synthesize(insertSeq, inserted, deleteSeq, deleted);
+			},
+		};
+	}
+
+	/**
+	 * Given two strings, this method finds an edit which can be applied to the
+	 * first string to result in the second.
+	 *
+	 * @param startHint - An optional hint can be provided to disambiguate edits
+	 * which cannot be inferred by comparing the text alone. For example,
+	 * inserting "a" into the string "aaaa" to make it "aaaaa" could be an
+	 * insertion at any index in the string. This value should be the smaller of
+	 * the start indices of the selection from before and after the edit.
+	 */
+	static diff(text1: string, text2: string, startHint?: number): Edit {
+		let prefix = commonPrefixLength(text1, text2);
+		let suffix = commonSuffixLength(text1, text2);
+
+		// prefix and suffix overlap when edits are in runs of the same character.
+		if (prefix + suffix > Math.min(text1.length, text2.length)) {
+			if (startHint != null && startHint >= 0) {
+				prefix = Math.min(prefix, startHint);
+				if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
+					prefix--;
+				}
+			}
+
+			// Recalculate suffix for the sliced strings
+			suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
+		}
+
+		return Edit.builder(text1)
+			.retain(prefix)
+			.insert(text2.slice(prefix, text2.length - suffix))
+			.delete(text1.length - prefix - suffix)
+			.retain(suffix)
+			.build();
+	}
+
 	/**
 	 * Returns an array of operations, which is more readable than the parts
 	 * array.
@@ -107,19 +216,15 @@ export class Edit {
 	 * When insertions and deletions happen at the same index, deletions will
 	 * always appear before insertions in the operations array (deletion-first format).
 	 */
-	operations(): Array<Operation> {
-		const operations: Array<Operation> = [];
+	operations(): Operation[] {
+		const operations: Operation[] = [];
 		let currentPos = 0;
 
 		// Handle empty edit (just final position)
 		if (this.parts.length === 1) {
 			const finalPos = this.parts[0] as number;
 			if (finalPos > 0) {
-				operations.push({
-					type: "retain",
-					start: 0,
-					end: finalPos,
-				});
+				operations.push({type: "retain", start: 0, end: finalPos});
 			}
 			return operations;
 		}
@@ -132,11 +237,7 @@ export class Edit {
 
 			// Add retain operation for gap if needed
 			if (position > currentPos) {
-				operations.push({
-					type: "retain",
-					start: currentPos,
-					end: position,
-				});
+				operations.push({type: "retain", start: currentPos, end: position});
 			}
 
 			// Add operations at this position (deletion-first format)
@@ -149,11 +250,7 @@ export class Edit {
 				});
 			}
 			if (inserted) {
-				operations.push({
-					type: "insert",
-					start: position,
-					value: inserted,
-				});
+				operations.push({type: "insert", start: position, value: inserted});
 			}
 
 			// Move current position past the deletion
@@ -163,11 +260,7 @@ export class Edit {
 		// Handle final retain if needed
 		const finalPos = this.parts[this.parts.length - 1] as number;
 		if (finalPos > currentPos) {
-			operations.push({
-				type: "retain",
-				start: currentPos,
-				end: finalPos,
-			});
+			operations.push({type: "retain", start: currentPos, end: finalPos});
 		}
 
 		return operations;
@@ -199,8 +292,12 @@ export class Edit {
 
 	/** Composes two consecutive edits. */
 	compose(that: Edit): Edit {
-		let [insertSeqA, insertedA, deleteSeqA, deletedA] = factor(this);
-		let [insertSeqB, insertedB, deleteSeqB, deletedB] = factor(that);
+		const factoredA = factor(this);
+		const factoredB = factor(that);
+		let [insertSeqA, insertedA, deleteSeqA] = factoredA;
+		let [insertSeqB, , deleteSeqB, deletedB] = factoredB;
+		const deletedA = factoredA[3];
+		const insertedB = factoredB[1];
 		// Expand all subseqs so that they share the same coordinate space.
 		deleteSeqA = S.expand(deleteSeqA, insertSeqA);
 		deleteSeqB = S.expand(deleteSeqB, deleteSeqA);
@@ -229,9 +326,10 @@ export class Edit {
 	}
 
 	invert(): Edit {
-		let [insertSeq, inserted, deleteSeq, deleted] = factor(this);
-		deleteSeq = S.expand(deleteSeq, insertSeq);
-		insertSeq = S.shrink(insertSeq, deleteSeq);
+		const [factoredInsertSeq, inserted, factoredDeleteSeq, deleted] =
+			factor(this);
+		const deleteSeq = S.expand(factoredDeleteSeq, factoredInsertSeq);
+		const insertSeq = S.shrink(factoredInsertSeq, deleteSeq);
 		return synthesize(deleteSeq, deleted, insertSeq, inserted);
 	}
 
@@ -282,24 +380,16 @@ export class Edit {
 		const deleteOnlyR1 = S.shrink(deleteOnlyR, deleteSeqL1);
 		const deleteSeqR2 = S.shrink(deleteOnlyR1, insertSeqR3);
 
-		const resultL = synthesize(
-			insertSeqL3,
-			insertedL,
-			deleteSeqL2,
-			deletedL1,
-		).normalize();
-		const resultR = synthesize(
-			insertSeqR3,
-			insertedR,
-			deleteSeqR2,
-			deletedR1,
-		).normalize();
+		const resultL =
+			synthesize(insertSeqL3, insertedL, deleteSeqL2, deletedL1).normalize();
+		const resultR =
+			synthesize(insertSeqR3, insertedR, deleteSeqR2, deletedR1).normalize();
 		return [resultL, resultR];
 	}
 
 	normalize(): Edit {
-		const insertSeq: Array<number> = [];
-		const deleteSeq: Array<number> = [];
+		const insertSeq: number[] = [];
+		const deleteSeq: number[] = [];
 		let inserted = "";
 		let deleted = "";
 		let insertion: string | undefined;
@@ -453,115 +543,6 @@ export class Edit {
 
 		return false;
 	}
-
-	static builder(value: string = ""): EditBuilder {
-		let index = 0;
-		let inserted = "";
-		let deleted = "";
-		const insertSeq: Subseq = [];
-		const deleteSeq: Subseq = [];
-
-		return {
-			retain(length: number) {
-				if (value != null && value !== "") {
-					length = Math.min(value.length - index, length);
-				}
-
-				if (length > 0) {
-					index += length;
-					S.pushSegment(insertSeq, length, false);
-					S.pushSegment(deleteSeq, length, false);
-				}
-				return this;
-			},
-
-			delete(length: number) {
-				if (value != null && value !== "") {
-					length = Math.min(value.length - index, length);
-					deleted += value.slice(index, index + length);
-				}
-				// When no text is provided, deletion is tracked as empty string
-
-				index += length;
-				S.pushSegment(insertSeq, length, false);
-				S.pushSegment(deleteSeq, length, true);
-				return this;
-			},
-
-			insert(value: string) {
-				S.pushSegment(insertSeq, value.length, true);
-				inserted += value;
-				return this;
-			},
-
-			concat(edit: Edit) {
-				const ops = edit.operations();
-				for (const op of ops) {
-					switch (op.type) {
-						case "delete":
-							this.delete(op.end - op.start);
-							break;
-						case "insert":
-							this.insert(op.value);
-							break;
-						case "retain":
-							this.retain(op.end - op.start);
-							break;
-					}
-				}
-
-				if (value != null && index > value.length) {
-					throw new RangeError("Edit is longer than original value");
-				}
-
-				return this;
-			},
-
-			build(): Edit {
-				if (value != null && index < value.length) {
-					S.pushSegment(insertSeq, value.length - index, false);
-					S.pushSegment(deleteSeq, value.length - index, false);
-				}
-
-				return synthesize(insertSeq, inserted, deleteSeq, deleted);
-			},
-		};
-	}
-
-	/**
-	 * Given two strings, this method finds an edit which can be applied to the
-	 * first string to result in the second.
-	 *
-	 * @param startHint - An optional hint can be provided to disambiguate edits
-	 * which cannot be inferred by comparing the text alone. For example,
-	 * inserting "a" into the string "aaaa" to make it "aaaaa" could be an
-	 * insertion at any index in the string. This value should be the smaller of
-	 * the start indices of the selection from before and after the edit.
-	 */
-	static diff(text1: string, text2: string, startHint?: number): Edit {
-		let prefix = commonPrefixLength(text1, text2);
-		let suffix = commonSuffixLength(text1, text2);
-
-		// prefix and suffix overlap when edits are in runs of the same character.
-		if (prefix + suffix > Math.min(text1.length, text2.length)) {
-			if (startHint != null && startHint >= 0) {
-				prefix = Math.min(prefix, startHint);
-				if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
-					prefix--;
-				}
-			}
-
-			// Recalculate suffix for the sliced strings
-			suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
-		}
-
-		return Edit.builder(text1)
-			.retain(prefix)
-			.insert(text2.slice(prefix, text2.length - suffix))
-			.delete(text1.length - prefix - suffix)
-			.retain(suffix)
-			.build();
-	}
 }
 
 function synthesize(
@@ -586,7 +567,7 @@ function synthesize(
 	let pendingDeleted = "";
 	let pendingInserted = "";
 
-	function flushPending() {
+	function flushPending(): void {
 		if (pendingPos >= 0 && (pendingDeleted || pendingInserted)) {
 			parts.push(pendingPos, pendingDeleted, pendingInserted);
 			pendingPos = -1;
@@ -714,8 +695,8 @@ function commonSuffixLength(text1: string, text2: string): number {
 }
 
 function factor(edit: Edit): [Subseq, string, Subseq, string] {
-	const insertSeq: Array<number> = [];
-	const deleteSeq: Array<number> = [];
+	const insertSeq: number[] = [];
+	const deleteSeq: number[] = [];
 	let inserted = "";
 	let deleted = "";
 	const operations = edit.operations();
@@ -803,7 +784,6 @@ function erase(subseq1: Subseq, str: string, subseq2: Subseq): string {
 
 	return result;
 }
-
 
 function validateEditParts(parts: Array<string | number>): void {
 	// Check minimum length (must be at least final position)

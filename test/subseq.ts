@@ -389,10 +389,7 @@ test("mask: multiple inserts, some interior", () => {
 	// Offset 1 == start → not marked
 	// Offset 2 interior → marked
 	// Offset 3 == end → not marked
-	Assert.equal(
-		Subseq.mask([1, 1, 1, 1, 1, 1, 1], [1, 2, 1]),
-		[3, 1, 3],
-	);
+	Assert.equal(Subseq.mask([1, 1, 1, 1, 1, 1, 1], [1, 2, 1]), [3, 1, 3]);
 });
 
 test("mask: multiple inclusion runs", () => {
@@ -400,10 +397,7 @@ test("mask: multiple inclusion runs", () => {
 	// subseq2: [1, 2, 2, 2, 1] — runs [1, 3) and [5, 7)
 	// Offset 2 interior to [1, 3) → marked
 	// Offset 5 interior to [5, 7) → not marked (5 == start)
-	Assert.equal(
-		Subseq.mask([2, 1, 3, 1, 2], [1, 2, 2, 2, 1]),
-		[2, 1, 6],
-	);
+	Assert.equal(Subseq.mask([2, 1, 3, 1, 2], [1, 2, 2, 2, 1]), [2, 1, 6]);
 });
 
 test.run();

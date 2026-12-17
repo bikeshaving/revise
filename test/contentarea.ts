@@ -1,5 +1,6 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
+
 import {ContentAreaElement} from "../src/contentarea";
 
 let area!: ContentAreaElement;
@@ -296,10 +297,10 @@ let area!: ContentAreaElement;
 
 	test("empty inline element edge-case", () => {
 		// An edge case when rendering code as such.
-		//<pre>
+		// <pre>
 		//  <div><code></code><br></div>
 		//  <div><code></code><br></div>
-		//</pre>
+		// </pre>
 		area.innerHTML =
 			"<pre><div><code></code><br></div><div><code></code><br></div></pre>";
 		Assert.is(area.value, "\n\n");
@@ -309,9 +310,9 @@ let area!: ContentAreaElement;
 		const br0 = div0.childNodes[1];
 		const div1 = pre!.childNodes[1];
 
-		//<pre>
+		// <pre>
 		//  <div><br><code></code></div>
-		//</pre>
+		// </pre>
 		div1.remove();
 		br0.remove();
 		(div0 as HTMLElement).prepend(document.createElement("br"));
@@ -812,7 +813,7 @@ let area!: ContentAreaElement;
 	});
 
 	test("data content", () => {
-		//<div>Hello <img> World <img></div>
+		// <div>Hello <img> World <img></div>
 		area.innerHTML =
 			'<div>hello <img data-content="👋"> world <img data-content="🌎"></div>';
 
@@ -881,11 +882,11 @@ let area!: ContentAreaElement;
 	});
 
 	test("data-content before end of line", () => {
-		//<div>
+		// <div>
 		//  <div>Hello <img></div>
 		//  <div><br></div>
 		//  <div><br></div>
-		//</div>
+		// </div>
 		area.innerHTML =
 			'<div><div>Hello <img data-content="🌎"></div><div class="1"><br></div><div class="2"><br></div></div>';
 		Assert.is(area.value, "Hello 🌎\n\n\n");
@@ -1063,7 +1064,7 @@ let area!: ContentAreaElement;
 
 	test("innerHTML replace with whitespace siblings (the real-world case)", () => {
 		area.innerHTML = "\n\t<div><div>Hello</div><div>World</div></div>\n";
-		area.value;
+		void area.value;
 
 		const outer = area.querySelector("div") as HTMLElement;
 		outer.innerHTML = "<div>Hello!</div><div>World</div>";

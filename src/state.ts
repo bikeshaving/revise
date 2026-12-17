@@ -1,7 +1,13 @@
+import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
 import {EditHistory} from "./history.js";
 import {Keyer} from "./keyer.js";
-import type {SelectionRange} from "./contentarea.js";
+
+const _value = Symbol.for("EditableState._value");
+const _history = Symbol.for("EditableState._history");
+const _keyer = Symbol.for("EditableState._keyer");
+const _selection = Symbol.for("EditableState._selection");
+const _source = Symbol.for("EditableState._source");
 
 export type {SelectionRange};
 
@@ -34,27 +40,43 @@ export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 }
 
 export class EditableState {
-	#value: string;
-	#history: EditHistory;
-	#keyer: Keyer;
-	#selection: SelectionRange | undefined;
-	#source: string | null;
-
-	get value(): string { return this.#value; }
-	get history(): EditHistory { return this.#history; }
-	get keyer(): Keyer { return this.#keyer; }
-	get selection(): SelectionRange | undefined { return this.#selection; }
-	get source(): string | null { return this.#source; }
-
+	declare [_value]: string;
+	declare [_history]: EditHistory;
+	declare [_keyer]: Keyer;
+	declare [_selection]: SelectionRange | undefined;
+	declare [_source]: string | null;
 	constructor(options?: {value?: string}) {
-		this.#value = options?.value ?? "";
-		this.#history = new EditHistory();
-		this.#keyer = new Keyer();
-		this.#selection = undefined;
-		this.#source = null;
+		this[_value] = options?.value ?? "";
+		this[_history] = new EditHistory();
+		this[_keyer] = new Keyer();
+		this[_selection] = undefined;
+		this[_source] = null;
 	}
 
-	applyEdit(edit: Edit, options?: string | {source?: string; history?: boolean}): void {
+	get value(): string {
+		return this[_value];
+	}
+
+	get history(): EditHistory {
+		return this[_history];
+	}
+
+	get keyer(): Keyer {
+		return this[_keyer];
+	}
+
+	get selection(): SelectionRange | undefined {
+		return this[_selection];
+	}
+
+	get source(): string | null {
+		return this[_source];
+	}
+
+	applyEdit(
+		edit: Edit,
+		options?: string | {source?: string; history?: boolean},
+	): void {
 		let source: string | undefined;
 		let recordHistory = true;
 		if (typeof options === "string") {
@@ -65,51 +87,54 @@ export class EditableState {
 		}
 
 		edit = edit.normalize();
-		this.#value = edit.apply(this.#value);
-		this.#keyer.transform(edit);
+		this[_value] = edit.apply(this[_value]);
+		this[_keyer].transform(edit);
 		if (recordHistory && source !== "history") {
-			this.#history.append(edit);
+			this[_history].append(edit);
 		}
-		this.#selection = selectionRangeFromEdit(edit);
-		this.#source = source ?? null;
+		this[_selection] = selectionRangeFromEdit(edit);
+		this[_source] = source ?? null;
 	}
 
-	setValue(newValue: string, options?: string | {source?: string; history?: boolean}): void {
-		const edit = Edit.diff(this.#value, newValue);
+	setValue(
+		newValue: string,
+		options?: string | {source?: string; history?: boolean},
+	): void {
+		const edit = Edit.diff(this[_value], newValue);
 		this.applyEdit(edit, options);
 	}
 
 	undo(): boolean {
-		const edit = this.#history.undo();
+		const edit = this[_history].undo();
 		if (!edit) return false;
 		this.applyEdit(edit, "history");
 		return true;
 	}
 
 	redo(): boolean {
-		const edit = this.#history.redo();
+		const edit = this[_history].redo();
 		if (!edit) return false;
 		this.applyEdit(edit, "history");
 		return true;
 	}
 
 	canUndo(): boolean {
-		return this.#history.canUndo();
+		return this[_history].canUndo();
 	}
 
 	canRedo(): boolean {
-		return this.#history.canRedo();
+		return this[_history].canRedo();
 	}
 
 	checkpoint(): void {
-		this.#history.checkpoint();
+		this[_history].checkpoint();
 	}
 
-	reset(value: string = ""): void {
-		this.#value = value;
-		this.#history = new EditHistory();
-		this.#keyer = new Keyer();
-		this.#selection = undefined;
-		this.#source = "reset";
+	reset(value = ""): void {
+		this[_value] = value;
+		this[_history] = new EditHistory();
+		this[_keyer] = new Keyer();
+		this[_selection] = undefined;
+		this[_source] = "reset";
 	}
 }

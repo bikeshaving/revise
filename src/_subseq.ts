@@ -1,48 +1,44 @@
-/*
- * This module provides utility functions for building and operating on
- * “subsequences.” Subsequences are created by taking zero or more elements
- * from a sequence while preserving the order of the remaining elements. While
- * this specific module does not care about what those sequences actually are,
- * for the purposes of this library, sequences are always strings, measured in
- * UTF-16 code units, and subsequences can be used to represent operations over
- * the entire string like insertions and deletions.
- *
- * We define subsequences as arrays of numbers, where each number represents
- * the length of a continguous segment from the original sequence. These number
- * alternate between representing excluded and included segments from the
- * original sequence, with the first number representing the length of an
- * excluded segment. In other words, the first segment represents an excluded
- * segment, the second included, the third excluded, etc.
- *
- * Given the string sequence "abcdefgh", the following subsequence arrays
- * represent the indicated strings.
- *
- *   [0, 4, 4] = "abcd"
- *   [4, 4] = "efgh"
- *   [0, 2, 2, 2, 2] = "ab" "ef"
- *   [2, 2, 2, 2] = "cd" "gh"
- *   [0, 1, 6, 1] = "a" "h"
- *   [1, 1, 1, 1, 1, 1, 1, 1] = "b" "d" "f" "h"
- *
- * Because the first segment is always excluded, a subsequence array will start
- * with a 0 if the subsequence to indicate that the first element of the
- * sequence is included. No other 0s will appear in a well-constructed
- * subsequence array.
- *
- * This module is separate from "./edit.js" so that its functions can be
- * re-exported for analysis on edits. It is not a public entry point;
- * consumers should import subseq utilities from "@b9g/revise/edit.js".
- */
-export type Subseq = Array<number>;
+// This module provides utility functions for building and operating on
+// “subsequences.” Subsequences are created by taking zero or more elements
+// from a sequence while preserving the order of the remaining elements. While
+// this specific module does not care about what those sequences actually are,
+// for the purposes of this library, sequences are always strings, measured in
+// UTF-16 code units, and subsequences can be used to represent operations over
+// the entire string like insertions and deletions.
+//
+// We define subsequences as arrays of numbers, where each number represents
+// the length of a continguous segment from the original sequence. These number
+// alternate between representing excluded and included segments from the
+// original sequence, with the first number representing the length of an
+// excluded segment. In other words, the first segment represents an excluded
+// segment, the second included, the third excluded, etc.
+//
+// Given the string sequence "abcdefgh", the following subsequence arrays
+// represent the indicated strings.
+//
+//   [0, 4, 4] = "abcd"
+//   [4, 4] = "efgh"
+//   [0, 2, 2, 2, 2] = "ab" "ef"
+//   [2, 2, 2, 2] = "cd" "gh"
+//   [0, 1, 6, 1] = "a" "h"
+//   [1, 1, 1, 1, 1, 1, 1, 1] = "b" "d" "f" "h"
+//
+// Because the first segment is always excluded, a subsequence array will start
+// with a 0 if the subsequence to indicate that the first element of the
+// sequence is included. No other 0s will appear in a well-constructed
+// subsequence array.
+//
+// This module is separate from "./edit.js" so that its functions can be
+// re-exported for analysis on edits. It is not a public entry point;
+// consumers should import subseq utilities from "@b9g/revise/edit.js".
+export type Subseq = number[];
 
 export function measure(subseq: Subseq): {
 	length: number;
 	includedLength: number;
 	excludedLength: number;
 } {
-	let length = 0,
-		includedLength = 0,
-		excludedLength = 0;
+	let length = 0, includedLength = 0, excludedLength = 0;
 	for (let i = 0; i < subseq.length; i++) {
 		const s = subseq[i];
 		length += s;
@@ -81,8 +77,8 @@ export function pushSegment(
 	}
 }
 
-///** A utility method to debug subseqs. */
-//function print(subseq: Subseq): string {
+/// ** A utility method to debug subseqs. */
+// function print(subseq: Subseq): string {
 //	let result = "";
 //	for (let i = 0; i < subseq.length; i++) {
 //		if (i % 2 === 0) {
@@ -93,7 +89,7 @@ export function pushSegment(
 //	}
 //
 //	return result;
-//}
+// }
 
 export function contains(subseq: Subseq, index: number): boolean {
 	if (index < 0) {
@@ -206,7 +202,7 @@ export function intersection(subseq1: Subseq, subseq2: Subseq): Subseq {
 }
 
 export function difference(subseq1: Subseq, subseq2: Subseq): Subseq {
-	const result: Array<number> = [];
+	const result: number[] = [];
 	for (const [length, included1, included2] of align(subseq1, subseq2)) {
 		pushSegment(result, length, included1 && !included2);
 	}
@@ -234,7 +230,7 @@ export function expand(subseq1: Subseq, subseq2: Subseq): Subseq {
 		throw new Error("Length mismatch");
 	}
 
-	const result: Array<number> = [];
+	const result: number[] = [];
 	for (
 		let i1 = 0, i2 = 0, length1 = 0, included1 = true, included2 = true;
 		i2 < subseq2.length;
@@ -267,8 +263,8 @@ export function interleave(subseq1: Subseq, subseq2: Subseq): [Subseq, Subseq] {
 		throw new Error("Length mismatch");
 	}
 
-	const result1: Array<number> = [];
-	const result2: Array<number> = [];
+	const result1: number[] = [];
+	const result2: number[] = [];
 	for (
 		let i1 = 0,
 			i2 = 0,
@@ -343,9 +339,14 @@ export function mask(subseq1: Subseq, subseq2: Subseq): Subseq {
 				included2 = j % 2 === 1;
 				remaining2 = subseq2[j];
 			}
-			pushSegment(result, len,
-				excludedPos > 0 && excludedPos < length2 &&
-				included2 && pos2 < excludedPos);
+			pushSegment(
+				result,
+				len,
+				excludedPos > 0 &&
+				excludedPos < length2 &&
+				included2 &&
+				pos2 < excludedPos,
+			);
 		}
 	}
 	return result;
