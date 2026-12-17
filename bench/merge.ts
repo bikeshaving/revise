@@ -6,10 +6,9 @@
  * a cursor which moves forward, with occasional deletions and jumps.
  */
 import {Edit} from "../src/edit.js";
+import {addEdit, createLog, revertEdits} from "../src/merge.js";
 import {EditableState} from "../src/state.js";
 import type {StateMessage} from "../src/state.js";
-
-const _revertEdits = Symbol.for("EditableState._revertEdits");
 
 const sent = new Map<EditableState, StateMessage>();
 
@@ -171,11 +170,15 @@ const scenarios: Record<string, () => void> = {
 	/** Reverting an edit with `n` synced edits after it. */
 	revert() {
 		for (const n of [100, 1000, 10000]) {
-			const a = copy("a", base);
-			const ta = new Typist(a);
-			const first = ta.type();
-			for (let i = 0; i < n; i++) ta.type();
-			const [, ms] = time(() => (a as any)[_revertEdits]([first.id]));
+			// On the log, since undo reverts only the latest group.
+			const log = createLog("a", base);
+			const first = addEdit(log, new Edit([0, "", "x", log.length]));
+			for (let i = 0; i < n; i++) {
+				const at = ri(log.length + 1);
+				addEdit(log, new Edit([at, "", "abcdefghij"[ri(10)], log.length]));
+			}
+
+			const [, ms] = time(() => revertEdits(log, [first.id]));
 			console.info(`revert after n=${n}: ${fmt(ms)}`);
 		}
 	},

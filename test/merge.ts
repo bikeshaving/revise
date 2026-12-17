@@ -2,88 +2,94 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {consolidate, Edit, factor, Subseq as S} from "../src/edit";
-import {EditableState} from "../src/state";
+import {
+	addEdit,
+	createLog,
+	forgetCopy,
+	hasEdit,
+	joinLog,
+	readValue,
+	receiveMessage,
+	revertEdits,
+	reverting,
+	snapshotLog,
+	trimLog,
+} from "../src/merge";
 import type {
 	EditId,
+	Log,
 	StateMessage,
 	StateSnapshot,
 	StateVersion,
-} from "../src/state";
+} from "../src/merge";
 
 const test = suite("Merging");
 
-const _publish = Symbol.for("EditableState._publish");
-const _receive = Symbol.for("EditableState._receive");
-const _revertEdits = Symbol.for("EditableState._revertEdits");
-const _reverting = Symbol.for("EditableState._reverting");
-const _has = Symbol.for("EditableState._has");
-
 /**
- * Drives the log of an EditableState directly: edits as written, without
+ * A copy of the document as its log alone: edits as written, without
  * history, and reverts of any edits, which undo alone could not reach.
  */
 class Copy {
-	readonly state: EditableState;
+	readonly log: Log;
 
 	constructor(id: string, value = "", snapshot?: StateSnapshot) {
-		this.state = new EditableState(snapshot ? {id, snapshot} : {id, value});
+		this.log = snapshot ? joinLog(id, snapshot) : createLog(id, value);
 	}
 
 	get site(): string {
-		return this.state.id;
+		return this.log.id;
 	}
 
 	get value(): string {
-		return this.state.value;
+		return readValue(this.log);
 	}
 
 	get size(): number {
-		return this.state.size;
+		return this.log.entries.length;
 	}
 
 	get version(): StateVersion {
-		return this.state.version;
+		return Object.fromEntries(this.log.version);
 	}
 
 	get trimmed(): StateVersion {
-		return this.state.trimmed;
+		return Object.fromEntries(this.log.trimmed);
 	}
 
 	static from(id: string, snapshot: StateSnapshot): Copy {
 		return new Copy(id, "", snapshot);
 	}
 
-	/** Makes an edit as written, even one which changes nothing. */
 	edit(edit: Edit): StateMessage {
-		return (this.state as any)[_publish](edit);
+		return addEdit(this.log, edit);
 	}
 
 	receive(message: StateMessage): Edit | null {
-		return (this.state as any)[_receive](message);
+		return receiveMessage(this.log, message);
 	}
 
 	revert(ids: EditId[]): {message: StateMessage; edit: Edit} | null {
-		return (this.state as any)[_revertEdits](ids);
+		return revertEdits(this.log, ids);
 	}
 
 	reverting(ids: EditId[]): Edit | null {
-		return (this.state as any)[_reverting](ids);
+		return reverting(this.log, ids);
 	}
 
 	has(id: EditId): boolean {
-		return (this.state as any)[_has](id);
+		return hasEdit(this.log, id);
 	}
 
-	trim(versions?: Record<string, StateVersion>, keep?: EditId): number {
-		return this.state.trim(versions, keep ? [keep] : []);
+	trim(versions: Record<string, StateVersion> = {}, keep?: EditId): number {
+		return trimLog(this.log, versions, keep);
 	}
 
 	forget(id: string): void {
-		this.state.forget(id);
+		forgetCopy(this.log, id);
 	}
 
 	snapshot(): StateSnapshot {
-		return this.state.snapshot();
+		return snapshotLog(this.log);
 	}
 }
 
@@ -97,7 +103,7 @@ const ri = (n: number) => Math.floor(rnd() * n);
 // --- the reference replay ---
 //
 // The document for a set of edits, computed from scratch as a function of the
-// set and nothing else. It shares the rules of EditableState (where an insertion
+// set and nothing else. It shares the rules of the log (where an insertion
 // goes among characters its author could not see) but none of its machinery:
 // there is no log order to maintain, no rewinding and no windowing. Each edit
 // is lifted onto the union string of exactly the edits its author had seen,
