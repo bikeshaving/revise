@@ -6,7 +6,7 @@ const _clock = Symbol.for("Replica._clock");
 const _log = Symbol.for("Replica._log");
 const _order = Symbol.for("Replica._order");
 const _sites = Symbol.for("Replica._sites");
-const _known = Symbol.for("Replica._known");
+const _entry = Symbol.for("Replica._entry");
 const _heads = Symbol.for("Replica._heads");
 const _waiting = Symbol.for("Replica._waiting");
 const _version = Symbol.for("Replica._version");
@@ -83,14 +83,45 @@ export interface ReplicaSnapshot {
 	waiting: ReplicaMessage[];
 }
 
+/** For each site, the highest clock from that site which an edit had seen. */
+interface Seen {
+	get(site: string): number | undefined;
+	[Symbol.iterator](): Iterator<[string, number]>;
+}
+
+/**
+ * What an edit had seen: what is in `base`, and the edits from its own site
+ * up to its own clock. Consecutive edits from one site, which have seen
+ * nothing new in between, share their base.
+ */
+class Successor implements Seen {
+	readonly base: Map<string, number>;
+	readonly site: string;
+	readonly clock: number;
+
+	constructor(base: Map<string, number>, site: string, clock: number) {
+		this.base = base;
+		this.site = site;
+		this.clock = clock;
+	}
+
+	get(site: string): number | undefined {
+		return site === this.site ? this.clock : this.base.get(site);
+	}
+
+	*[Symbol.iterator](): Iterator<[string, number]> {
+		yield *this.base;
+		yield [this.site, this.clock];
+	}
+}
+
 interface Entry {
 	id: ReplicaId;
-	key: string;
 	parents: ReplicaId[];
 	edit: Edit;
 
 	/** For each site, the highest clock from that site which this edit has seen. */
-	seen: Map<string, number>;
+	seen: Seen;
 
 	/**
 	 * The change this edit made to this replica's document when it was
@@ -126,7 +157,7 @@ interface Segment {
 /** What this replica knows about another site, from the edits it has sent. */
 interface Peer {
 	/** What the latest edit from the site had seen. */
-	seen: Map<string, number>;
+	seen: Seen;
 
 	/** The number of edits in the log which that edit had not seen. */
 	unseen: number;
@@ -152,7 +183,7 @@ export function compareIds(a: ReplicaId, b: ReplicaId): number {
 	return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }
 
-function hasSeen(seen: Map<string, number>, entry: Entry): boolean {
+function hasSeen(seen: Seen, entry: Entry): boolean {
 	return (seen.get(entry.id[1]) ?? 0) >= entry.id[0];
 }
 
@@ -503,13 +534,12 @@ export class Replica {
 
 	/** The edits in the log from each site, in the order of their ids. */
 	declare [_sites]: Map<string, Entry[]>;
-	declare [_known]: Map<string, Entry>;
 	declare [_heads]: Map<string, ReplicaId>;
 	declare [_waiting]: ReplicaMessage[];
 	declare [_version]: Map<string, number>;
 
 	/** For each site, what the latest edit integrated from it had seen. */
-	declare [_latest]: Map<string, Map<string, number>>;
+	declare [_latest]: Map<string, Seen>;
 
 	/** For each site, the highest clock of its edits which trim() discarded. */
 	declare [_trimmed]: Map<string, number>;
@@ -535,11 +565,10 @@ export class Replica {
 		this[_log] = [];
 		this[_order] = [];
 		this[_sites] = new Map<string, Entry[]>();
-		this[_known] = new Map<string, Entry>();
 		this[_heads] = new Map<string, ReplicaId>();
 		this[_waiting] = [];
 		this[_version] = new Map<string, number>();
-		this[_latest] = new Map<string, Map<string, number>>();
+		this[_latest] = new Map<string, Seen>();
 		this[_trimmed] = new Map<string, number>();
 		this[_live] = [];
 		this[_folded] = new Map<string, number>();
@@ -602,25 +631,27 @@ export class Replica {
 			replica[_version].set(site, snapshot.trimmed[site]);
 		}
 
-		// An edit comes after its parents in the order they were integrated.
 		for (const {id, parents, edit, applied} of snapshot.log) {
-			const entry: Entry = {
+			replica[_order].push({
 				id,
-				key: keyOf(id),
 				parents,
 				edit: new Edit(edit),
-				seen: replica[_seenOf](id, parents),
+				seen: undefined!,
 				applied: new Edit(applied),
 				live: false,
-			};
-			replica[_order].push(entry);
-			replica[_known].set(entry.key, entry);
+			});
 		}
 
 		// The union string starts as the document alone, with every edit
 		// folded. An edit which arrives not having seen one of them rebuilds it.
 		replica[_log] = replica[_order]
 			.slice().sort((a, b) => compareIds(a.id, b.id));
+
+		// An edit comes after its parents in the order they were integrated.
+		for (const entry of replica[_order]) {
+			entry.seen = replica[_seenOf](entry.id, entry.parents);
+		}
+
 		for (const entry of replica[_log]) {
 			const [clock, site] = entry.id;
 			let entries = replica[_sites].get(site);
@@ -655,9 +686,7 @@ export class Replica {
 
 	/** Whether this replica has integrated the edit with the given id. */
 	has(id: ReplicaId): boolean {
-		return (
-			this[_known].has(keyOf(id)) || id[0] <= (this[_trimmed].get(id[1]) ?? 0)
-		);
+		return (!!this[_entry](id) || id[0] <= (this[_trimmed].get(id[1]) ?? 0));
 	}
 
 	/**
@@ -747,8 +776,9 @@ export class Replica {
 		// Every edit still to come has seen the discarded edits, so none of
 		// them needs to stay live.
 		const folding = new Set<Entry>();
+		const discarded = new Set<Entry>();
 		for (const entry of this[_log].splice(0, k)) {
-			this[_known].delete(entry.key);
+			discarded.add(entry);
 			const [clock, site] = entry.id;
 			if ((this[_trimmed].get(site) ?? 0) < clock) {
 				this[_trimmed].set(site, clock);
@@ -768,7 +798,7 @@ export class Replica {
 		}
 
 		// A checkpoint splits the edits by when they arrived as well.
-		this[_order] = this[_order].filter((entry) => this[_known].has(entry.key));
+		this[_order] = this[_order].filter((entry) => !discarded.has(entry));
 		if (folding.size) {
 			this[_live] = this[_live].filter((entry) => entry.live);
 			this[_segments] = fold(this[_segments], folding);
@@ -889,7 +919,7 @@ export class Replica {
 		let first: Entry | undefined;
 		let live = true;
 		for (const id of ids) {
-			const entry = this[_known].get(keyOf(id));
+			const entry = this[_entry](id);
 			if (entry) {
 				keys.add(entry);
 				live = live && entry.live;
@@ -949,10 +979,29 @@ export class Replica {
 	 * and everything trim() discarded, which every edit still to come has
 	 * seen.
 	 */
-	[_seenOf](id: ReplicaId, parents: ReplicaId[]): Map<string, number> {
+	[_seenOf](id: ReplicaId, parents: ReplicaId[]): Seen {
+		// The usual case, typing: the edit's only parent is the last edit from
+		// the same site, so it has seen what that one had, and that edit.
+		if (parents.length === 1 && parents[0][1] === id[1]) {
+			const parent = this[_entry](parents[0]);
+			if (parent && parent.seen instanceof Successor) {
+				let covered = true;
+				for (const [site, clock] of this[_trimmed]) {
+					if ((parent.seen.get(site) ?? 0) < clock) {
+						covered = false;
+						break;
+					}
+				}
+
+				if (covered) {
+					return new Successor(parent.seen.base, id[1], id[0]);
+				}
+			}
+		}
+
 		const seen = new Map(this[_trimmed]);
 		for (const parent of parents) {
-			const entry = this[_known].get(keyOf(parent));
+			const entry = this[_entry](parent);
 			if (!entry) {
 				continue;
 			}
@@ -964,15 +1013,14 @@ export class Replica {
 			}
 		}
 
-		seen.set(id[1], id[0]);
-		return seen;
+		seen.delete(id[1]);
+		return new Successor(seen, id[1], id[0]);
 	}
 
 	[_integrate](message: ReplicaMessage): Edit {
 		const {id, parents} = message;
 		const entry: Entry = {
 			id,
-			key: keyOf(id),
 			parents,
 			edit: new Edit(message.edit),
 			seen: this[_seenOf](id, parents),
@@ -992,12 +1040,11 @@ export class Replica {
 		}
 
 		this[_log].splice(position, 0, entry);
-		this[_known].set(entry.key, entry);
 		for (const parent of parents) {
 			this[_heads].delete(keyOf(parent));
 		}
 
-		this[_heads].set(entry.key, id);
+		this[_heads].set(keyOf(id), id);
 		this[_version].set(id[1], id[0]);
 		this[_latest].set(id[1], entry.seen);
 		this[_clock] = Math.max(this[_clock], id[0]);
@@ -1060,7 +1107,7 @@ export class Replica {
 	}
 
 	/** The number of edits in the log which an edit with this `seen` has not seen. */
-	[_countUnseen](seen: Map<string, number>): number {
+	[_countUnseen](seen: Seen): number {
 		let count = 0;
 		for (const [site, entries] of this[_sites]) {
 			count += entries.length - indexAfter(entries, seen.get(site) ?? 0);
@@ -1137,6 +1184,14 @@ export class Replica {
 	}
 
 	/** The position in the log of the edit with the given id, or where it would go. */
+	/** The entry in the log with the given id, if there is one. */
+	[_entry](id: ReplicaId): Entry | undefined {
+		const entry = this[_log][this[_indexOf](id)];
+		return entry && entry.id[0] === id[0] && entry.id[1] === id[1]
+			? entry
+			: undefined;
+	}
+
 	[_indexOf](id: ReplicaId): number {
 		let low = 0;
 		let high = this[_log].length;
