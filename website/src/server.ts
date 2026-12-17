@@ -70,9 +70,6 @@ import reviseHistoryModule from "./clients/revise/history.ts" with {
 import reviseStateModule from "./clients/revise/state.ts" with {
 	assetBase: "/static/",
 };
-import reviseReplicaModule from "./clients/revise/replica.ts" with {
-	assetBase: "/static/",
-};
 
 // Import CrankEditable client bundle for live code preview iframe
 import crankEditableModule from "./clients/crankeditable/index.ts" with {
@@ -104,7 +101,6 @@ export const staticURLs: Record<string, string> = {
 	"@b9g/revise/keyer.js": reviseKeyerModule,
 	"@b9g/revise/history.js": reviseHistoryModule,
 	"@b9g/revise/state.js": reviseStateModule,
-	"@b9g/revise/replica.js": reviseReplicaModule,
 	"@b9g/crankeditable": crankEditableModule,
 };
 

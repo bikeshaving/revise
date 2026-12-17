@@ -9,10 +9,10 @@
  * connection which has stopped replying as a lost connection.
  */
 import type {
-	ReplicaId,
-	ReplicaMessage,
-	ReplicaSnapshot,
-	ReplicaVersion,
+	EditId,
+	StateMessage,
+	StateSnapshot,
+	StateVersion,
 } from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
@@ -29,43 +29,43 @@ export type ToServer =
 		type: "hello";
 		protocol: number;
 		id?: string;
-		version?: ReplicaVersion;
-		reach?: ReplicaId;
+		version?: StateVersion;
+		reach?: EditId;
 	} |
 
 	/** An edit made by the client: sent once, and again after a reconnect. */
-	{type: "edit"; message: ReplicaMessage} |
+	{type: "edit"; message: StateMessage} |
 
 	/**
 	 * What the client has integrated, and the oldest edit its undo could
 	 * still revert, which the server must keep.
 	 */
-	{type: "version"; version: ReplicaVersion; reach?: ReplicaId};
+	{type: "version"; version: StateVersion; reach?: EditId};
 
 export type ToClient =
-	{type: "welcome"; id: string; snapshot: ReplicaSnapshot} |
+	{type: "welcome"; id: string; snapshot: StateSnapshot} |
 	{
 		type: "welcome";
 		id: string;
 
 		/** What the server has, so the client can resend what it lacks. */
-		version: ReplicaVersion;
+		version: StateVersion;
 
 		/** The edits the client missed. */
-		messages: ReplicaMessage[];
+		messages: StateMessage[];
 	} |
 
 	/** The client speaks another version of the protocol. */
 	{type: "refused"; reason: string} |
 
 	/** An edit from another client. */
-	{type: "edit"; message: ReplicaMessage} |
+	{type: "edit"; message: StateMessage} |
 
 	/** What the server has integrated, in reply to a version. */
-	{type: "version"; version: ReplicaVersion};
+	{type: "version"; version: StateVersion};
 
 /** Whether a version includes the edit with the given id. */
-export function covers(version: ReplicaVersion, [
+export function covers(version: StateVersion, [
 	clock,
 	site,
 ]: [number, string]): boolean {
@@ -73,10 +73,7 @@ export function covers(version: ReplicaVersion, [
 }
 
 /** Whether one version includes everything another does. */
-export function includes(
-	version: ReplicaVersion,
-	other: ReplicaVersion,
-): boolean {
+export function includes(version: StateVersion, other: StateVersion): boolean {
 	for (const site in other) {
 		if ((version[site] ?? 0) < other[site]) {
 			return false;

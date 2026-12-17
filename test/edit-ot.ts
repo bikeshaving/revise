@@ -7,7 +7,7 @@
  * assert the current behavior so that a change to it gets noticed.
  *
  * Three or more peers which exchange edits directly need more than transform
- * can give. See Replica, and test/replica.ts.
+ * can give. See EditableState, and test/merge.ts.
  *
  * Generators use tiny alphabets and short strings so that same-index
  * collisions, overlapping deletes and coincidental prefix/suffix matches

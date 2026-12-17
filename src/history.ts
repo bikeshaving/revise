@@ -1,5 +1,5 @@
 import type {Edit} from "./edit.js";
-import type {ReplicaId} from "./replica.js";
+import type {EditId} from "./merge.js";
 
 // TODO: Figure out if these make sense as Edit methods.
 function isNoop(edit: Edit): boolean {
@@ -27,7 +27,7 @@ function isComplex(edit: Edit): boolean {
  */
 export interface HistoryGroup {
 	/** Every edit made for the step, in order, as ids in the log. */
-	ids: ReplicaId[];
+	ids: EditId[];
 
 	/** How many of the ids are the step's own edits, before any undo. */
 	edits: number;
@@ -61,7 +61,7 @@ export interface HistoryGroup {
  * or null if nothing was left of the step to take back.
  */
 export type Revert = (group: HistoryGroup) => {
-	id: ReplicaId;
+	id: EditId;
 	edit: Edit;
 	mark: number;
 } | null;
@@ -95,7 +95,7 @@ export class EditHistory {
 	 * Records a local edit with the id it was given in the log. `mark` counts
 	 * the changes from outside the history so far.
 	 */
-	append(edit: Edit, id: ReplicaId, mark = 0): void {
+	append(edit: Edit, id: EditId, mark = 0): void {
 		if (isNoop(edit)) {
 			return;
 		} else if (this.redoStack.length) {
@@ -155,7 +155,7 @@ export class EditHistory {
 }
 
 /** The edits to revert to take a group back or forward again. */
-export function revertible(group: HistoryGroup): ReplicaId[] {
+export function revertible(group: HistoryGroup): EditId[] {
 	return group.ids.length === group.edits
 		? group.ids
 		: [group.ids[group.ids.length - 1]];

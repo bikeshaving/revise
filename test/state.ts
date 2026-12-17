@@ -7,7 +7,7 @@ import {
 	mapSelection,
 	selectionRangeFromEdit,
 } from "../src/state.js";
-import type {ReplicaMessage} from "../src/state.js";
+import type {StateMessage} from "../src/state.js";
 
 /****************************************/
 /** * selectionRangeFromEdit tests     ***/
@@ -326,7 +326,7 @@ function network(
 	value: string,
 	sites: string[],
 ): {states: EditableState[]; sync(index?: number): void} {
-	const queues = new Map<string, ReplicaMessage[]>();
+	const queues = new Map<string, StateMessage[]>();
 	const states = sites.map((site) => {
 		queues.set(site, []);
 		return new EditableState({
@@ -611,8 +611,8 @@ collabTest("canUndo is false when others have taken back everything", () => {
 });
 
 collabTest("a copy can join from another's snapshot", () => {
-	const sent: ReplicaMessage[] = [];
-	const send = (message: ReplicaMessage) => sent.push(message);
+	const sent: StateMessage[] = [];
+	const send = (message: StateMessage) => sent.push(message);
 	const a = new EditableState({value: "hello", id: "a", send});
 	a.applyEdit(new Edit([5, "", " world", 5]));
 	const snapshot = JSON.parse(JSON.stringify(a.snapshot()));
@@ -862,8 +862,8 @@ collabTest("a saved copy resumes with its history", () => {
 });
 
 collabTest("a saved copy resumes among the others", () => {
-	const toA: ReplicaMessage[] = [];
-	const toB: ReplicaMessage[] = [];
+	const toA: StateMessage[] = [];
+	const toB: StateMessage[] = [];
 	const a = new EditableState({
 		value: "hello",
 		id: "a",
@@ -874,7 +874,7 @@ collabTest("a saved copy resumes among the others", () => {
 		id: "b",
 		send: (m) => toA.push(m),
 	});
-	const deliver = (state: EditableState, queue: ReplicaMessage[]) => {
+	const deliver = (state: EditableState, queue: StateMessage[]) => {
 		for (const message of queue.splice(0)) state.receive(message);
 	};
 	type(a, 5, 0, " world");

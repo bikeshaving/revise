@@ -8,15 +8,15 @@
  * to the number of milliseconds a client may stay away before the server
  * stops waiting for it when trimming.
  *
- * The server is a replica like any other. It integrates each client's edits
- * and passes them on to the other clients.
+ * The server is a copy of the document like any other. It takes each
+ * client's edits and passes them on to the other clients.
  *
  * It keeps two things. The history is every edit it has had, in the order
- * it got them, kept for good (in DATA, if given). The replica holds the
+ * it got them, kept for good (in DATA, if given). The state holds the
  * document, and trims its log once every client has caught up, so it stays
  * small. A client can come back after any length of time, with any edits
- * made offline: if it had not seen something the replica has trimmed, the
- * server starts the replica again from the history before taking its edits.
+ * made offline: if it had not seen something the state has trimmed, the
+ * server starts the state again from the history before taking its edits.
  */
 import {appendFileSync, existsSync, readFileSync} from "node:fs";
 
@@ -24,11 +24,7 @@ import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
 import {EditableState} from "../../src/state.ts";
-import type {
-	ReplicaId,
-	ReplicaMessage,
-	ReplicaVersion,
-} from "../../src/state.ts";
+import type {EditId, StateMessage, StateVersion} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
 
@@ -38,37 +34,37 @@ const DATA = process.env.DATA;
 const GRACE = Number(process.env.GRACE) || 5 * 60 * 1000;
 
 /** Every edit the server has had, in the order it got them. */
-const history: ReplicaMessage[] = [];
+const history: StateMessage[] = [];
 const inHistory = new Set<string>();
-const keyOf = ({id}: ReplicaMessage) => id[0] + "@" + id[1];
+const keyOf = ({id}: StateMessage) => id[0] + "@" + id[1];
 
 function rebuild(): EditableState {
-	const replica = new EditableState({id: "server", value: START});
+	const state = new EditableState({id: "server", value: START});
 	for (const message of history) {
-		replica.receive(message);
+		state.receive(message);
 	}
 
-	return replica;
+	return state;
 }
 
 if (DATA && existsSync(DATA)) {
 	for (const line of readFileSync(DATA, "utf8").split("\n")) {
 		if (line) {
-			const message: ReplicaMessage = JSON.parse(line);
+			const message: StateMessage = JSON.parse(line);
 			history.push(message);
 			inHistory.add(keyOf(message));
 		}
 	}
 }
 
-let replica = rebuild();
+let state = rebuild();
 
 /**
  * The latest version each client has reported, which trimming waits for.
  * A client which disconnects stays here until it has been away for GRACE;
  * after that, trimming stops waiting for it.
  */
-const versions = new Map<string, ReplicaVersion>();
+const versions = new Map<string, StateVersion>();
 
 /** When each disconnected client left. */
 const away = new Map<string, number>();
@@ -81,10 +77,10 @@ function send(socket: Socket, data: ToClient): void {
 }
 
 /** How far back each client's undo can still revert, as it last reported. */
-const reaches = new Map<string, ReplicaId | undefined>();
+const reaches = new Map<string, EditId | undefined>();
 
 function trim(): void {
-	replica.trim(Object.fromEntries(versions), Array.from(reaches.values()));
+	state.trim(Object.fromEntries(versions), Array.from(reaches.values()));
 }
 
 setInterval(() => {
@@ -93,7 +89,7 @@ setInterval(() => {
 			away.delete(site);
 			versions.delete(site);
 			reaches.delete(site);
-			replica.forget(site);
+			state.forget(site);
 		}
 	}
 
@@ -121,23 +117,23 @@ function onMessage(socket: Socket, data: ToServer): void {
 				const id = crypto.randomUUID().slice(0, 8);
 				socket.data.id = id;
 				// The new client has whatever the snapshot has.
-				versions.set(id, replica.version);
-				send(socket, {type: "welcome", id, snapshot: replica.snapshot()});
+				versions.set(id, state.version);
+				send(socket, {type: "welcome", id, snapshot: state.snapshot()});
 				return;
 			}
 
 			// A client which comes back, perhaps after the server forgot it or
 			// restarted. Its edits may be concurrent with any edit it had not
-			// seen, so the replica needs everything it had not seen.
+			// seen, so the state needs everything it had not seen.
 			const version = data.version ?? {};
-			if (!includes(version, replica.trimmed)) {
-				replica = rebuild();
-				// The new replica has heard from every client in the history,
+			if (!includes(version, state.trimmed)) {
+				state = rebuild();
+				// The new state has heard from every client in the history,
 				// including ones the server had stopped waiting for.
 				for (const message of history) {
 					const site = message.id[1];
 					if (site !== data.id && !versions.has(site)) {
-						replica.forget(site);
+						state.forget(site);
 					}
 				}
 			}
@@ -149,7 +145,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 			send(socket, {
 				type: "welcome",
 				id: data.id,
-				version: replica.version,
+				version: state.version,
 				messages: history.filter((message) => !covers(version, message.id)),
 			});
 			return;
@@ -169,7 +165,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 				appendFileSync(DATA, JSON.stringify(message) + "\n");
 			}
 
-			replica.receive(message);
+			state.receive(message);
 			for (const other of sockets) {
 				if (other !== socket && other.data.id) {
 					send(other, {type: "edit", message});
@@ -182,7 +178,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 			versions.set(socket.data.id!, data.version);
 			reaches.set(socket.data.id!, data.reach);
 			trim();
-			send(socket, {type: "version", version: replica.version});
+			send(socket, {type: "version", version: state.version});
 			return;
 		}
 	}
@@ -219,8 +215,8 @@ const server = Bun.serve<{id?: string}>({
 		} else if (pathname === "/state") {
 			// For tests: what the server holds.
 			return Response.json({
-				value: replica.value,
-				size: replica.size,
+				value: state.value,
+				size: state.size,
 				history: history.length,
 				clients: versions.size,
 			});

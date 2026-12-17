@@ -2,10 +2,90 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {consolidate, Edit, factor, Subseq as S} from "../src/edit";
-import {Replica} from "../src/replica";
-import type {ReplicaId, ReplicaMessage, ReplicaVersion} from "../src/replica";
+import {EditableState} from "../src/state";
+import type {
+	EditId,
+	StateMessage,
+	StateSnapshot,
+	StateVersion,
+} from "../src/state";
 
-const test = suite("Replica");
+const test = suite("Merging");
+
+const _publish = Symbol.for("EditableState._publish");
+const _receive = Symbol.for("EditableState._receive");
+const _revertEdits = Symbol.for("EditableState._revertEdits");
+const _reverting = Symbol.for("EditableState._reverting");
+const _has = Symbol.for("EditableState._has");
+
+/**
+ * Drives the log of an EditableState directly: edits as written, without
+ * history, and reverts of any edits, which undo alone could not reach.
+ */
+class Copy {
+	readonly state: EditableState;
+
+	constructor(id: string, value = "", snapshot?: StateSnapshot) {
+		this.state = new EditableState(snapshot ? {id, snapshot} : {id, value});
+	}
+
+	get site(): string {
+		return this.state.id;
+	}
+
+	get value(): string {
+		return this.state.value;
+	}
+
+	get size(): number {
+		return this.state.size;
+	}
+
+	get version(): StateVersion {
+		return this.state.version;
+	}
+
+	get trimmed(): StateVersion {
+		return this.state.trimmed;
+	}
+
+	static from(id: string, snapshot: StateSnapshot): Copy {
+		return new Copy(id, "", snapshot);
+	}
+
+	/** Makes an edit as written, even one which changes nothing. */
+	edit(edit: Edit): StateMessage {
+		return (this.state as any)[_publish](edit);
+	}
+
+	receive(message: StateMessage): Edit | null {
+		return (this.state as any)[_receive](message);
+	}
+
+	revert(ids: EditId[]): {message: StateMessage; edit: Edit} | null {
+		return (this.state as any)[_revertEdits](ids);
+	}
+
+	reverting(ids: EditId[]): Edit | null {
+		return (this.state as any)[_reverting](ids);
+	}
+
+	has(id: EditId): boolean {
+		return (this.state as any)[_has](id);
+	}
+
+	trim(versions?: Record<string, StateVersion>, keep?: EditId): number {
+		return this.state.trim(versions, keep ? [keep] : []);
+	}
+
+	forget(id: string): void {
+		this.state.forget(id);
+	}
+
+	snapshot(): StateSnapshot {
+		return this.state.snapshot();
+	}
+}
 
 // --- deterministic randomness ---
 
@@ -17,7 +97,7 @@ const ri = (n: number) => Math.floor(rnd() * n);
 // --- the reference replay ---
 //
 // The document for a set of edits, computed from scratch as a function of the
-// set and nothing else. It shares the rules of Replica (where an insertion
+// set and nothing else. It shares the rules of EditableState (where an insertion
 // goes among characters its author could not see) but none of its machinery:
 // there is no log order to maintain, no rewinding and no windowing. Each edit
 // is lifted onto the union string of exactly the edits its author had seen,
@@ -52,7 +132,7 @@ interface Lifted {
 	deleted: string;
 }
 
-const refId = (id: ReplicaId) => String(id[0]).padStart(6, "0") + "." + id[1];
+const refId = (id: EditId) => String(id[0]).padStart(6, "0") + "." + id[1];
 
 function pick(text: string, subseq: S.Subseq, included: boolean): string {
 	let result = "";
@@ -278,22 +358,22 @@ function simulate(
 	const base = fresh(ri(4));
 	const replicas = Array.from(
 		{length: nReplicas},
-		(_, i) => new Replica(String(i), base),
+		(_, i) => new Copy(String(i), base),
 	);
-	const messages: ReplicaMessage[] = [];
+	const messages: StateMessage[] = [];
 	const ops = new Map<string, Op>();
 	const reference = createReference(base, ops);
 	const inserted = new Set<string>(base);
 	const deleted = new Set<string>();
 	// Relay queues: what each client has yet to send up, and yet to receive.
-	const up: ReplicaMessage[][] = replicas.map(() => []);
-	const down: ReplicaMessage[][] = replicas.map(() => []);
+	const up: StateMessage[][] = replicas.map(() => []);
+	const down: StateMessage[][] = replicas.map(() => []);
 	let reverted = false;
 
-	const integrated = (replica: Replica) =>
+	const integrated = (replica: Copy) =>
 		new Set(messages.filter((m) => replica.has(m.id)).map((m) => refId(m.id)));
 
-	const check = (replica: Replica, what: string): string | null => {
+	const check = (replica: Copy, what: string): string | null => {
 		const want = reference.textOf(integrated(replica));
 		if (replica.value !== want) {
 			return `${what} at site ${replica.site}: got ${JSON.stringify(replica.value)}, reference has ${JSON.stringify(want)}`;
@@ -301,26 +381,25 @@ function simulate(
 		return reference.problems[0] ?? null;
 	};
 
-	const deliver =
-		(replica: Replica, message: ReplicaMessage): string | null => {
-			const before = replica.value;
-			const size = replica.size;
-			// Through JSON, as a transport would send it.
-			const change = replica.receive(JSON.parse(JSON.stringify(message)));
-			if (
-				change
-					? !applies(change, before) || change.apply(before) !== replica.value
-					: before !== replica.value
-			) {
-				return `receive at site ${replica.site} returned an edit which does not match the change`;
+	const deliver = (replica: Copy, message: StateMessage): string | null => {
+		const before = replica.value;
+		const size = replica.size;
+		// Through JSON, as a transport would send it.
+		const change = replica.receive(JSON.parse(JSON.stringify(message)));
+		if (
+			change
+				? !applies(change, before) || change.apply(before) !== replica.value
+				: before !== replica.value
+		) {
+			return `receive at site ${replica.site} returned an edit which does not match the change`;
+		}
+		if (relay && replica === replicas[0] && replica.size > size) {
+			for (let i = 1; i < nReplicas; i++) {
+				if (String(i) !== message.id[1]) down[i].push(message);
 			}
-			if (relay && replica === replicas[0] && replica.size > size) {
-				for (let i = 1; i < nReplicas; i++) {
-					if (String(i) !== message.id[1]) down[i].push(message);
-				}
-			}
-			return check(replica, "after receive");
-		};
+		}
+		return check(replica, "after receive");
+	};
 
 	for (let step = 0; step < nSteps; step++) {
 		const index = relay ? 1 + ri(nReplicas - 1) : ri(nReplicas);
@@ -484,7 +563,7 @@ test("matches the reference: clients around a relaying server", () => {
 // --- the basics ---
 
 test("a local edit returns a message with an id, parents and parts", () => {
-	const replica = new Replica("a", "hello");
+	const replica = new Copy("a", "hello");
 	const first = replica.edit(new Edit([5, "", " world", 5]));
 	Assert.equal(first, {id: [1, "a"], parents: [], edit: [5, "", " world", 5]});
 	const second = replica.edit(new Edit([0, "h", "H", 11]));
@@ -497,14 +576,14 @@ test("a local edit returns a message with an id, parents and parts", () => {
 });
 
 test("a local edit for the wrong length throws", () => {
-	const replica = new Replica("a", "hello");
+	const replica = new Copy("a", "hello");
 	Assert.throws(() => replica.edit(new Edit([3, "", "x", 3])), /length/);
 	Assert.is(replica.value, "hello");
 });
 
 test("receive returns the edit which was applied", () => {
-	const a = new Replica("a", "hello");
-	const b = new Replica("b", "hello");
+	const a = new Copy("a", "hello");
+	const b = new Copy("b", "hello");
 	const message = a.edit(new Edit([5, "", "!", 5]));
 	const change = b.receive(message)!;
 	Assert.equal(change.parts, [5, "", "!", 5]);
@@ -512,8 +591,8 @@ test("receive returns the edit which was applied", () => {
 });
 
 test("receive ignores a message it has already integrated", () => {
-	const a = new Replica("a", "hello");
-	const b = new Replica("b", "hello");
+	const a = new Copy("a", "hello");
+	const b = new Copy("b", "hello");
 	const message = a.edit(new Edit([5, "", "!", 5]));
 	b.receive(message);
 	Assert.is(b.receive(message), null);
@@ -522,8 +601,8 @@ test("receive ignores a message it has already integrated", () => {
 });
 
 test("a message which arrives before its parent waits for it", () => {
-	const a = new Replica("a", "hello");
-	const b = new Replica("b", "hello");
+	const a = new Copy("a", "hello");
+	const b = new Copy("b", "hello");
 	const first = a.edit(new Edit([5, "", "!", 5]));
 	const second = a.edit(new Edit([0, "h", "H", 6]));
 	Assert.is(b.receive(second), null);
@@ -535,8 +614,8 @@ test("a message which arrives before its parent waits for it", () => {
 });
 
 test("concurrent edits converge in either order of arrival", () => {
-	const a = new Replica("a", "hello world");
-	const b = new Replica("b", "hello world");
+	const a = new Copy("a", "hello world");
+	const b = new Copy("b", "hello world");
 	const fromA = a.edit(new Edit([0, "hello", "goodbye", 11]));
 	const fromB = b.edit(new Edit([6, "world", "there", 11]));
 	a.receive(fromB);
@@ -546,8 +625,8 @@ test("concurrent edits converge in either order of arrival", () => {
 });
 
 test("an insertion inside text which is concurrently deleted survives", () => {
-	const a = new Replica("a", "abcd");
-	const b = new Replica("b", "abcd");
+	const a = new Copy("a", "abcd");
+	const b = new Copy("b", "abcd");
 	const fromA = a.edit(new Edit([2, "", "X", 4]));
 	const fromB = b.edit(new Edit([1, "bc", "", 4]));
 	a.receive(fromB);
@@ -559,8 +638,8 @@ test("an insertion inside text which is concurrently deleted survives", () => {
 test("the returned edit places a character among identical ones exactly", () => {
 	// Both insert "a" between the two a's. A diff of the before and after
 	// text could not say which "a" is new; the returned edit does.
-	const a = new Replica("a", "aa");
-	const b = new Replica("b", "aa");
+	const a = new Copy("a", "aa");
+	const b = new Copy("b", "aa");
 	const fromA = a.edit(new Edit([1, "", "a", 2]));
 	const fromB = b.edit(new Edit([1, "", "a", 2]));
 	// b's id is later, so b's insertion goes first.
@@ -574,7 +653,7 @@ test("three edits which transform() cannot order consistently", () => {
 	// One inserts after "b", one deletes "b", one inserts before it. Once
 	// "b" is gone the two insertions sit at the same position, and plain
 	// transform orders them by priority instead of by where they were.
-	const sites = ["a", "b", "c"].map((site) => new Replica(site, "b"));
+	const sites = ["a", "b", "c"].map((site) => new Copy(site, "b"));
 	const messages = [
 		sites[0].edit(new Edit([1, "", "A", 1])),
 		sites[1].edit(new Edit([0, "b", "", 1])),
@@ -582,15 +661,15 @@ test("three edits which transform() cannot order consistently", () => {
 	];
 	const orders = [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]];
 	for (const order of orders) {
-		const replica = new Replica("z", "b");
+		const replica = new Copy("z", "b");
 		for (const i of order) replica.receive(messages[i]);
 		Assert.is(replica.value, "CA");
 	}
 });
 
 test("surrogate pairs stay whole when one is replaced and deleted", () => {
-	const a = new Replica("a", "😀");
-	const b = new Replica("b", "😀");
+	const a = new Copy("a", "😀");
+	const b = new Copy("b", "😀");
 	const fromA = a.edit(Edit.diff("😀", "😁"));
 	const fromB = b.edit(Edit.diff("😀", ""));
 	a.receive(fromB);
@@ -606,25 +685,25 @@ test("surrogate pairs stay whole when one is replaced and deleted", () => {
  * message, and one which delivers everything queued in both directions.
  */
 function connected(value: string): {
-	a: Replica;
-	b: Replica;
-	edit(replica: Replica, edit: Edit | null): ReplicaMessage;
-	revert(replica: Replica, ids: ReplicaId[]): ReplicaMessage;
+	a: Copy;
+	b: Copy;
+	edit(replica: Copy, edit: Edit | null): StateMessage;
+	revert(replica: Copy, ids: EditId[]): StateMessage;
 	sync(): void;
 } {
-	const a = new Replica("a", value);
-	const b = new Replica("b", value);
-	const outbox = new Map<Replica, ReplicaMessage[]>([[a, []], [b, []]]);
+	const a = new Copy("a", value);
+	const b = new Copy("b", value);
+	const outbox = new Map<Copy, StateMessage[]>([[a, []], [b, []]]);
 	return {
 		a,
 		b,
-		edit(replica: Replica, edit: Edit | null): ReplicaMessage {
+		edit(replica: Copy, edit: Edit | null): StateMessage {
 			Assert.ok(edit, "expected an edit");
 			const message = replica.edit(edit!);
 			outbox.get(replica)!.push(message);
 			return message;
 		},
-		revert(replica: Replica, ids: ReplicaId[]): ReplicaMessage {
+		revert(replica: Copy, ids: EditId[]): StateMessage {
 			const result = replica.revert(ids);
 			Assert.ok(result, "expected something to revert");
 			outbox.get(replica)!.push(result!.message);
@@ -733,8 +812,8 @@ test("revert of the latest edit with nothing concurrent is its inverse", () => {
 		return t;
 	};
 	for (let r = 0; r < 300; r++) {
-		const replica = new Replica("a", fresh(ri(5)));
-		let last: ReplicaMessage | null = null;
+		const replica = new Copy("a", fresh(ri(5)));
+		let last: StateMessage | null = null;
 		let before = replica.value;
 		for (let i = 0; i < 4; i++) {
 			const edit = randomEdit(replica.value, fresh);
@@ -750,11 +829,9 @@ test("revert of the latest edit with nothing concurrent is its inverse", () => {
 
 // --- two people typing at the same place ---
 
-function typing(
-	type: (replica: Replica, text: string) => ReplicaMessage[],
-): string {
-	const a = new Replica("a", "[]");
-	const b = new Replica("b", "[]");
+function typing(type: (replica: Copy, text: string) => StateMessage[]): string {
+	const a = new Copy("a", "[]");
+	const b = new Copy("b", "[]");
 	const fromA = type(a, "abc");
 	const fromB = type(b, "xyz");
 	for (const message of fromB) a.receive(message);
@@ -806,10 +883,10 @@ test("KNOWN GAP: typing backward at the same place interleaves", () => {
  * trimmed base may name more parents, which imply nothing more.
  */
 function sameMessage(
-	a: ReplicaMessage | undefined,
-	b: ReplicaMessage | undefined,
+	a: StateMessage | undefined,
+	b: StateMessage | undefined,
 ): boolean {
-	const essence = (m: ReplicaMessage | undefined) =>
+	const essence = (m: StateMessage | undefined) =>
 		m && JSON.stringify([m.id, m.edit, m.revert]);
 	return essence(a) === essence(b);
 }
@@ -827,16 +904,16 @@ function simulateTrim(
 	};
 	const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 	const start = fresh(ri(6));
-	const trimming: Replica[] = [];
-	const keeping: Replica[] = [];
-	const reports: ReplicaVersion[] = [];
+	const trimming: Copy[] = [];
+	const keeping: Copy[] = [];
+	const reports: StateVersion[] = [];
 	// The step of each replica's latest trim, and when each message was made.
 	const lastTrim: number[] = [];
-	const madeAt = new Map<ReplicaMessage, number>();
-	const messages: ReplicaMessage[] = [];
+	const madeAt = new Map<StateMessage, number>();
+	const messages: StateMessage[] = [];
 	for (let i = 0; i < nReplicas; i++) {
-		trimming.push(new Replica(String(i), start));
-		keeping.push(new Replica(String(i), start));
+		trimming.push(new Copy(String(i), start));
+		keeping.push(new Copy(String(i), start));
 		reports.push({});
 		lastTrim.push(-1);
 	}
@@ -906,7 +983,7 @@ function simulateTrim(
 		} else if (roll < 0.87) {
 			reports[i] = trimming[i].version;
 		} else if (roll < 0.97) {
-			const others: Record<string, ReplicaVersion> = {};
+			const others: Record<string, StateVersion> = {};
 			reports.forEach((report, j) => {
 				if (j !== i) others[String(j)] = report;
 			});
@@ -915,7 +992,7 @@ function simulateTrim(
 			// revert it may revert reverts in turn.
 			const byKey = new Map(messages.map((m) => [refId(m.id), m]));
 			const reach = Math.min(...lastTrim);
-			let keep: ReplicaId | undefined;
+			let keep: EditId | undefined;
 			// Reverts still on their way to some replica count too: each report
 			// would carry how far back its replica could still revert, as of
 			// the edits it covers.
@@ -924,7 +1001,7 @@ function simulateTrim(
 					madeAt.get(m)! > reach ||
 					(m.revert && trimming.some((other) => !other.has(m.id))),
 			);
-			const visited = new Set<ReplicaMessage>();
+			const visited = new Set<StateMessage>();
 			while (stack.length) {
 				const m = stack.pop()!;
 				if (visited.has(m)) continue;
@@ -943,8 +1020,8 @@ function simulateTrim(
 			lastTrim[i] = step;
 		} else if (joins < nJoins) {
 			const site = String(trimming.length);
-			trimming.push(Replica.from(site, clone(trimming[i].snapshot())));
-			keeping.push(Replica.from(site, clone(keeping[i].snapshot())));
+			trimming.push(Copy.from(site, clone(trimming[i].snapshot())));
+			keeping.push(Copy.from(site, clone(keeping[i].snapshot())));
 			reports.push(trimming[trimming.length - 1].version);
 			lastTrim.push(lastTrim[i]);
 			joins++;
@@ -1006,9 +1083,9 @@ test("trim discards what every replica has, up to a checkpoint", () => {
 });
 
 test("forget stops waiting for a replica which has left", () => {
-	const a = new Replica("a", "abc");
-	const b = new Replica("b", "abc");
-	const c = new Replica("c", "abc");
+	const a = new Copy("a", "abc");
+	const b = new Copy("b", "abc");
+	const c = new Copy("c", "abc");
 	// c makes one edit, which everyone gets, and then leaves.
 	const fromC = c.edit(new Edit([3, "", "!", 3]));
 	a.receive(fromC);
@@ -1027,7 +1104,7 @@ test("a replica which joins from a snapshot takes part like any other", () => {
 	edit(a, new Edit([5, "", " world", 5]));
 	sync();
 	a.trim({b: b.version});
-	const c = Replica.from("c", JSON.parse(JSON.stringify(a.snapshot())));
+	const c = Copy.from("c", JSON.parse(JSON.stringify(a.snapshot())));
 	Assert.is(c.value, "hello world");
 	const fromC = c.edit(new Edit([0, "h", "H", 11]));
 	const fromB = b.edit(new Edit([11, "", "!", 11]));
@@ -1062,7 +1139,7 @@ test("a snapshot is a base and the messages since, the same for each replica", (
 	Assert.is(sa.base, sb.base);
 	// Restoring replays the messages onto the base.
 	for (const snapshot of [before, sa, sb]) {
-		const c = Replica.from("c", JSON.parse(JSON.stringify(snapshot)));
+		const c = Copy.from("c", JSON.parse(JSON.stringify(snapshot)));
 		Assert.is(c.value, a.value);
 	}
 });
@@ -1078,11 +1155,11 @@ test("a site which falls far behind catches up", () => {
 		return t;
 	};
 	const start = fresh(5);
-	const replicas = ["a", "b", "c"].map((site) => new Replica(site, start));
+	const replicas = ["a", "b", "c"].map((site) => new Copy(site, start));
 	const inserted = new Set<string>();
 	const deleted = new Set<string>();
-	const fromC: ReplicaMessage[] = [];
-	const toC: ReplicaMessage[] = [];
+	const fromC: StateMessage[] = [];
+	const toC: StateMessage[] = [];
 	for (let step = 0; step < 400; step++) {
 		const [a, b, c] = replicas;
 		const typist = step % 2 ? a : b;
@@ -1122,8 +1199,8 @@ test("a site which falls far behind catches up", () => {
 });
 
 test("concurrent edits which change nothing in an empty document", () => {
-	const a = new Replica("a");
-	const b = new Replica("b");
+	const a = new Copy("a");
+	const b = new Copy("b");
 	const m1 = a.edit(new Edit([0]));
 	const m2 = b.edit(new Edit([0]));
 	Assert.is(a.receive(m2)?.apply(""), "");

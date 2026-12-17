@@ -11,7 +11,7 @@ import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
-import type {ReplicaMessage, ReplicaVersion} from "@b9g/revise/state.js";
+import type {StateMessage, StateVersion} from "@b9g/revise/state.js";
 
 import {covers, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
@@ -147,14 +147,14 @@ function *Client(this: Context) {
 	let refused = "";
 
 	/** Edits sent which the server has not yet said it has. */
-	let unconfirmed: ReplicaMessage[] = [];
+	let unconfirmed: StateMessage[] = [];
 	let heard = 0;
 	let attempts = 0;
 	let retryAt = 0;
 	let retry: ReturnType<typeof setTimeout> | undefined;
 	const link = new Link();
 
-	const confirm = (version: ReplicaVersion): void => {
+	const confirm = (version: StateVersion): void => {
 		unconfirmed = unconfirmed.filter((message) => !covers(version, message.id));
 	};
 

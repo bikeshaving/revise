@@ -10,7 +10,7 @@
 import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
-import type {ReplicaMessage} from "@b9g/revise/state.js";
+import type {StateMessage} from "@b9g/revise/state.js";
 
 interface Peer {
 	name: string;
@@ -83,7 +83,7 @@ export function* CollabDemo(
 
 	const delay = () => latency * (jitter ? 0.25 + Math.random() * 1.5 : 1);
 
-	const send = (from: Peer, message: ReplicaMessage) => {
+	const send = (from: Peer, message: StateMessage) => {
 		const data = JSON.stringify(message);
 		const now = Date.now();
 		for (const to of peers) {

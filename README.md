@@ -201,7 +201,7 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 - `reset(value)` starts a new document, so every copy must reset to the same
   value.
 
-A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
+A `StateMessage` is `{id, parents, edit}`: the id of the edit, the ids of
 the latest edits its author had seen, and the parts of a plain `Edit`. A
 revert is `{id, parents, revert}`, with the ids of the edits it reverts. Both
 are safe to send as JSON.
@@ -211,7 +211,7 @@ edits which arrive late, and undo old ones. Once no message still to come
 can be concurrent with the start of the log, and no copy's undo can still
 reach it, that part can go:
 
-- `version: ReplicaVersion` — For each copy, the highest clock of its edits
+- `version: StateVersion` — For each copy, the highest clock of its edits
   which this one has, such as `{alice: 12, bob: 9}`. Safe to send as JSON.
 - `trim(versions?): number` — Discards the start of the log which every
   other copy is known to have, and which undo and redo can no longer take
@@ -221,7 +221,7 @@ reach it, that part can go:
   says what it had seen. Every copy of the document must be accounted for one
   way or the other, or nothing is discarded. A state which has never had
   company can trim with no versions.
-- `snapshot(): ReplicaSnapshot` — The document as `{base, trimmed, messages}`:
+- `snapshot(): StateSnapshot` — The document as `{base, trimmed, messages}`:
   the text with exactly the trimmed edits, which is the same for every copy
   trimmed to that version, and every other edit as the message which carried
   it. It is plain data, which stores as rows: a base for each version trimmed

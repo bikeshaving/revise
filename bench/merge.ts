@@ -1,24 +1,39 @@
 /**
- * Benchmarks for Replica. Run with `bun bench/replica.ts [scenario...]`.
+ * Benchmarks for merging edits between copies of an EditableState. Run with
+ * `bun bench/merge.ts [scenario...]`.
  *
  * Each scenario simulates people typing: mostly single characters inserted at
  * a cursor which moves forward, with occasional deletions and jumps.
  */
 import {Edit} from "../src/edit.js";
-import {Replica} from "../src/replica.js";
-import type {ReplicaMessage} from "../src/replica.js";
+import {EditableState} from "../src/state.js";
+import type {StateMessage} from "../src/state.js";
+
+const _revertEdits = Symbol.for("EditableState._revertEdits");
+
+const sent = new Map<EditableState, StateMessage>();
+
+/** A copy of the document which keeps the last message it sent. */
+function copy(id: string, value: string): EditableState {
+	const state: EditableState = new EditableState({
+		id,
+		value,
+		send: (message) => sent.set(state, message),
+	});
+	return state;
+}
 
 let seed = 1;
 const rnd = () =>
 	(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
 const ri = (n: number) => Math.floor(rnd() * n);
 
-/** A typist with a cursor in one replica's document. */
+/** A typist with a cursor in one copy's document. */
 class Typist {
 	cursor: number;
-	readonly replica: Replica;
+	readonly replica: EditableState;
 
-	constructor(replica: Replica) {
+	constructor(replica: EditableState) {
 		this.cursor = 0;
 		this.replica = replica;
 	}
@@ -40,8 +55,9 @@ class Typist {
 		return new Edit([this.cursor++, "", char, length]);
 	}
 
-	type(): ReplicaMessage {
-		return this.replica.edit(this.next());
+	type(): StateMessage {
+		this.replica.applyEdit(this.next());
+		return sent.get(this.replica)!;
 	}
 }
 
@@ -61,7 +77,7 @@ const scenarios: Record<string, () => void> = {
 	/** Three peers taking turns, every message delivered at once. */
 	synced() {
 		for (const n of [1000, 10000, 30000]) {
-			const peers = ["a", "b", "c"].map((s) => new Replica(s, base));
+			const peers = ["a", "b", "c"].map((s) => copy(s, base));
 			const typists = peers.map((p) => new Typist(p));
 			const [, ms] = time(() => {
 				for (let i = 0; i < n; i++) {
@@ -79,12 +95,12 @@ const scenarios: Record<string, () => void> = {
 	lagged() {
 		for (const lag of [1, 10, 50]) {
 			for (const n of [2000, 10000]) {
-				const a = new Replica("a", base);
-				const b = new Replica("b", base);
+				const a = copy("a", base);
+				const b = copy("b", base);
 				const ta = new Typist(a);
 				const tb = new Typist(b);
-				const toA: ReplicaMessage[] = [];
-				const toB: ReplicaMessage[] = [];
+				const toA: StateMessage[] = [];
+				const toB: StateMessage[] = [];
 				const [, ms] = time(() => {
 					for (let i = 0; i < n; i++) {
 						toB.push(ta.type());
@@ -106,12 +122,12 @@ const scenarios: Record<string, () => void> = {
 	/** A peer offline for `m` edits each side, then the exchange. */
 	offline() {
 		for (const m of [100, 300, 1000, 3000]) {
-			const a = new Replica("a", base);
-			const b = new Replica("b", base);
+			const a = copy("a", base);
+			const b = copy("b", base);
 			const ta = new Typist(a);
 			const tb = new Typist(b);
-			const fromA: ReplicaMessage[] = [];
-			const fromB: ReplicaMessage[] = [];
+			const fromA: StateMessage[] = [];
+			const fromB: StateMessage[] = [];
 			for (let i = 0; i < m; i++) {
 				fromA.push(ta.type());
 				fromB.push(tb.type());
@@ -133,8 +149,8 @@ const scenarios: Record<string, () => void> = {
 	/** A long synced log, then one concurrent pair of edits. */
 	longlog() {
 		for (const n of [1000, 10000, 50000]) {
-			const a = new Replica("a", base);
-			const b = new Replica("b", base);
+			const a = copy("a", base);
+			const b = copy("b", base);
 			const ta = new Typist(a);
 			const tb = new Typist(b);
 			for (let i = 0; i < n; i++) {
@@ -155,11 +171,11 @@ const scenarios: Record<string, () => void> = {
 	/** Reverting an edit with `n` synced edits after it. */
 	revert() {
 		for (const n of [100, 1000, 10000]) {
-			const a = new Replica("a", base);
+			const a = copy("a", base);
 			const ta = new Typist(a);
 			const first = ta.type();
 			for (let i = 0; i < n; i++) ta.type();
-			const [, ms] = time(() => a.revert([first.id]));
+			const [, ms] = time(() => (a as any)[_revertEdits]([first.id]));
 			console.info(`revert after n=${n}: ${fmt(ms)}`);
 		}
 	},
