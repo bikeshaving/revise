@@ -23,8 +23,8 @@ import {appendFileSync, existsSync, readFileSync} from "node:fs";
 import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
-import {Replica} from "../../src/replica.ts";
-import type {ReplicaMessage, ReplicaVersion} from "../../src/replica.ts";
+import {EditableState} from "../../src/state.ts";
+import type {ReplicaMessage, ReplicaVersion} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
 
@@ -38,8 +38,8 @@ const history: ReplicaMessage[] = [];
 const inHistory = new Set<string>();
 const keyOf = ({id}: ReplicaMessage) => id[0] + "@" + id[1];
 
-function rebuild(): Replica {
-	const replica = new Replica("server", START);
+function rebuild(): EditableState {
+	const replica = new EditableState({id: "server", value: START});
 	for (const message of history) {
 		replica.receive(message);
 	}
@@ -69,7 +69,7 @@ const versions = new Map<string, ReplicaVersion>();
 /** When each disconnected client left. */
 const away = new Map<string, number>();
 
-type Socket = ServerWebSocket<{site?: string}>;
+type Socket = ServerWebSocket<{id?: string}>;
 const sockets = new Set<Socket>();
 
 function send(socket: Socket, data: ToClient): void {
@@ -93,7 +93,7 @@ setInterval(() => {
 }, Math.min(GRACE, 10_000));
 
 function onMessage(socket: Socket, data: ToServer): void {
-	if (data.type !== "hello" && socket.data.site == null) {
+	if (data.type !== "hello" && socket.data.id == null) {
 		// Nothing counts before the handshake.
 		return;
 	}
@@ -109,12 +109,12 @@ function onMessage(socket: Socket, data: ToServer): void {
 				return;
 			}
 
-			if (data.site == null) {
-				const site = crypto.randomUUID().slice(0, 8);
-				socket.data.site = site;
+			if (data.id == null) {
+				const id = crypto.randomUUID().slice(0, 8);
+				socket.data.id = id;
 				// The new client has whatever the snapshot has.
-				versions.set(site, replica.version);
-				send(socket, {type: "welcome", site, snapshot: replica.snapshot()});
+				versions.set(id, replica.version);
+				send(socket, {type: "welcome", id, snapshot: replica.snapshot()});
 				return;
 			}
 
@@ -128,18 +128,18 @@ function onMessage(socket: Socket, data: ToServer): void {
 				// including ones the server had stopped waiting for.
 				for (const message of history) {
 					const site = message.id[1];
-					if (site !== data.site && !versions.has(site)) {
+					if (site !== data.id && !versions.has(site)) {
 						replica.forget(site);
 					}
 				}
 			}
 
-			socket.data.site = data.site;
-			away.delete(data.site);
-			versions.set(data.site, version);
+			socket.data.id = data.id;
+			away.delete(data.id);
+			versions.set(data.id, version);
 			send(socket, {
 				type: "welcome",
-				site: data.site,
+				id: data.id,
 				version: replica.version,
 				messages: history.filter((message) => !covers(version, message.id)),
 			});
@@ -162,7 +162,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 
 			replica.receive(message);
 			for (const other of sockets) {
-				if (other !== socket && other.data.site) {
+				if (other !== socket && other.data.id) {
 					send(other, {type: "edit", message});
 				}
 			}
@@ -170,7 +170,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 		}
 
 		case "version": {
-			versions.set(socket.data.site!, data.version);
+			versions.set(socket.data.id!, data.version);
 			trim();
 			send(socket, {type: "version", version: replica.version});
 			return;
@@ -194,7 +194,7 @@ if (!build.success) {
 const client = await build.outputs[0].text();
 const page = Bun.file(new URL("./index.html", import.meta.url).pathname);
 
-const server = Bun.serve<{site?: string}>({
+const server = Bun.serve<{id?: string}>({
 	port: Number(process.env.PORT) || 3000,
 	fetch(request, server) {
 		const {pathname} = new URL(request.url);
@@ -231,8 +231,8 @@ const server = Bun.serve<{site?: string}>({
 		},
 		close(socket) {
 			sockets.delete(socket);
-			if (socket.data.site) {
-				away.set(socket.data.site, Date.now());
+			if (socket.data.id) {
+				away.set(socket.data.id, Date.now());
 			}
 		},
 	},

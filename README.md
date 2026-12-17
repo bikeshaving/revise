@@ -113,7 +113,7 @@ strings.
   can be applied after the other. When both insert at the same position, the
   insertion from `this` goes first. Text inserted inside a range which the
   other edit deletes is kept. This is enough for two parties, such as a client
-  and a server which orders every edit; for anything else, use `Replica`.
+  and a server which orders every edit; for anything else, use `EditableState`.
 - `normalize(): Edit` — Normalize the edit (remove no-ops).
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`
@@ -125,15 +125,15 @@ strings.
 
 ### `@b9g/revise/history.js`
 
-**`EditHistory`** — Undo/redo stack that automatically composes consecutive
-simple edits into groups.
+**`EditHistory`** — Which edits undo and redo take back, as groups of edit
+ids in an `EditableState`'s log. Consecutive simple edits, such as typing,
+go in one group until a checkpoint.
 
-- `append(edit): void` — Record an edit. Consecutive simple edits are composed; complex edits (multiple operations) trigger a checkpoint.
-- `checkpoint(): void` — Break the current edit group.
-- `undo(): Edit | undefined` — Pop the undo stack and return the inverted edit.
-- `redo(): Edit | undefined` — Pop the redo stack and return the edit.
-- `canUndo(): boolean`
-- `canRedo(): boolean`
+- `append(edit, id): void` — Record a local edit with its id in the log. Consecutive simple edits join the current group; complex edits (multiple operations) start a new one.
+- `checkpoint(): void` — Close the current group.
+- `undo(revert): boolean` and `redo(revert): boolean` — Revert the latest group with `revert(group)`, which returns the id of the reverting edit, or `null` if nothing is left to revert, in which case the next group is tried.
+- `canUndo(): boolean`, `canRedo(): boolean` — Whether there are groups on the stacks.
+- `current`, `undoStack`, `redoStack` — The groups, as arrays of ids.
 
 ### `@b9g/revise/keyer.js`
 
@@ -144,103 +144,6 @@ update all key positions.
 
 - `keyAt(index): number` — Get or create a stable key for a text position.
 - `transform(edit): void` — Update all key positions after an edit.
-
-### `@b9g/revise/replica.js`
-
-**`Replica`** — A copy of a document which can be edited independently and
-kept in sync with other copies by exchanging messages. Each local edit
-produces one small message, which is sent once. Messages may arrive in any
-order and more than once, and replicas which have received the same messages
-hold the same text. How messages travel is up to you: a server which relays
-them is itself a replica, and so is each peer in a network without one.
-
-```js
-import {Edit} from "@b9g/revise/edit.js";
-import {Replica} from "@b9g/revise/replica.js";
-
-const alice = new Replica("alice", "hello");
-const bob = new Replica("bob", "hello");
-
-const fromAlice = alice.edit(new Edit([5, "", " world", 5]));
-const fromBob = bob.edit(new Edit([0, "h", "H", 5]));
-
-alice.receive(fromBob);
-bob.receive(fromAlice);
-alice.value; // "Hello world"
-bob.value; // "Hello world"
-```
-
-- `new Replica(site, value?)` — `site` must be unique among the replicas of a
-  document, and every replica must start from the same `value`.
-- `value: string` — The current text.
-- `edit(edit): ReplicaMessage` — Apply a local edit and return the message to
-  send to other replicas.
-- `receive(message): Edit | null` — Integrate a message. Returns the edit which
-  takes the previous value to the new one, or `null` if the value did not
-  change (a duplicate, or a message waiting for one it depends on).
-- `revert(ids): Edit | null` — Selective undo. Computes the edit which takes
-  back the edits with the given ids in the current value, and leaves every
-  other edit in place: characters they inserted are deleted, and characters
-  they deleted come back where they were, unless someone else deleted them
-  too. It does not change the value; pass the result to `edit()` to apply and
-  send it. Any replica can revert any edit it has, its own or another's.
-  Returns `null` if there is nothing left to undo. To redo, revert the edit
-  which did the undoing.
-- `has(id): boolean`, `size: number`
-
-```js
-const message = alice.edit(new Edit([5, "", "!", 5])); // "hello!"
-bob.receive(message);
-bob.edit(new Edit([0, "h", "H", 6])); // "Hello!"
-const undo = alice.revert([message.id]);
-alice.edit(undo); // "hello", then "Hello" once Bob's edit arrives
-```
-
-A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
-the latest edits its author had seen, and the parts of a plain `Edit`. It is
-safe to send as JSON.
-
-**Trimming and joining.** A replica keeps a log of edits so that it can
-place edits which arrive late, and revert old ones. Once no message still to
-come can be concurrent with the start of the log, that part can go:
-
-- `version: ReplicaVersion` — For each site, the highest clock of its edits
-  which this replica has integrated, such as `{alice: 12, bob: 9}`. Safe to
-  send as JSON.
-- `trim(versions?): number` — Discards the start of the log which every
-  other replica is known to have integrated, and returns how many edits it
-  discarded. `versions` maps each other replica's site to a version it
-  reported, which may be out of date. A replica which has sent this one an
-  edit needs no report; the latest edit received from it says what it had
-  seen. Every replica of the document must be accounted for one way or the
-  other, or nothing is discarded. Discarded edits can no longer be reverted.
-- `snapshot(): ReplicaSnapshot` — The replica's state, safe to send as JSON.
-- `Replica.from(site, snapshot)` — Starts a new replica from a snapshot,
-  without the edits before it. The others must account for it in `trim()`
-  from then on.
-
-```js
-// Each replica shares its version now and then, for instance with messages.
-alice.trim({bob: bobVersion});
-// A new replica joins from anyone's snapshot.
-const carol = Replica.from("carol", alice.snapshot());
-```
-
-- `forget(site)` — Stops waiting for a replica which has left for good, so
-  that `trim()` can discard what it had not seen. That replica must send
-  nothing more; if it comes back, it should start again from a snapshot.
-
-A replica which leaves without being forgotten keeps the others from
-trimming what it had not seen, so a long-lived document needs to agree on
-who is still taking part, for instance with a server which forgets clients
-that stay away too long.
-
-**A server.** [`examples/server`](examples/server) is a WebSocket server for
-one document, with a client page: new clients join from a snapshot, clients
-which reconnect are sent what they missed and resend what they made
-offline, and the server trims its log and forgets clients which stay away
-too long. Run it with `npm run example:server` and open
-http://localhost:3000 in several windows.
 
 ### `@b9g/revise/state.js`
 
@@ -262,19 +165,26 @@ together value, keyer, history, and selection.
 
 #### Collaboration
 
-Give `EditableState` a `site` and a `send` callback to keep several copies of
-a document in sync. Each copy uses a [`Replica`](#b9grevisereplicajs) inside.
+Every `EditableState` is a copy of its document which can be kept in sync
+with other copies by exchanging messages. Each local edit produces one small
+message, which is sent once. Messages may arrive in any order and more than
+once, and copies which have received the same messages hold the same text.
+How messages travel is up to you: a server which relays them holds a copy
+like any other, and so does each peer in a network without one.
 
 ```js
 const state = new EditableState({
   value: "hello",
-  site: "alice",
+  id: "alice",
   send: (message) => socket.send(JSON.stringify(message)),
 });
 
 socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 ```
 
+- `id: string` — A name for this copy which no other copy of the document
+  uses. Pass it as an option, ideally one handed out by a server; otherwise
+  one is generated. Every copy must start from the same `value`.
 - `receive(message): boolean` — Apply an edit from another copy. Returns
   whether the value changed. The selection moves with the text around it
   instead of jumping to the remote change.
@@ -285,8 +195,51 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   where that text is now, and leave everyone else's edits in place. A group
   with nothing left to undo, such as text someone else has since deleted, is
   skipped.
-- `replica: Replica | undefined` — The replica, when a site was given.
-- The `snapshot` option joins a document which is already being edited, from
-  another copy's `replica.snapshot()`, instead of starting from `value`.
-- `reset(value)` starts a new replica, so every copy must reset to the same
+- `reset(value)` starts a new document, so every copy must reset to the same
   value.
+
+A `ReplicaMessage` is `{id, parents, edit}`: the id of the edit, the ids of
+the latest edits its author had seen, and the parts of a plain `Edit`. It is
+safe to send as JSON.
+
+**Trimming and joining.** A state keeps a log of edits so that it can place
+edits which arrive late, and undo old ones. Once no message still to come
+can be concurrent with the start of the log, and undo can no longer reach
+it, that part can go:
+
+- `version: ReplicaVersion` — For each copy, the highest clock of its edits
+  which this one has, such as `{alice: 12, bob: 9}`. Safe to send as JSON.
+- `trim(versions?): number` — Discards the start of the log which every
+  other copy is known to have, and which undo and redo can no longer take
+  back, and returns how many edits it discarded. `versions` maps each other
+  copy's id to a version it reported, which may be out of date. A copy which
+  has sent this one an edit needs no report; the latest edit received from it
+  says what it had seen. Every copy of the document must be accounted for one
+  way or the other, or nothing is discarded. A state which has never had
+  company can trim with no versions.
+- `snapshot(): ReplicaSnapshot` — The document's state, safe to send as JSON.
+  The `snapshot` option starts a new copy from it, without the edits before
+  it. The others must account for the new copy in `trim()` from then on.
+
+```js
+// Each copy shares its version now and then, for instance with messages.
+alice.trim({bob: bobVersion});
+// A new copy joins from anyone's snapshot.
+const carol = new EditableState({id: "carol", snapshot: alice.snapshot()});
+```
+
+- `forget(id)` — Stops waiting for a copy which has left for good, so that
+  `trim()` can discard what it had not seen. That copy must send nothing
+  more; if it comes back, it should start again from a snapshot.
+
+A copy which leaves without being forgotten keeps the others from trimming
+what it had not seen, so a long-lived document needs to agree on who is
+still taking part, for instance with a server which forgets clients that
+stay away too long.
+
+**A server.** [`examples/server`](examples/server) is a WebSocket server for
+one document, with a client page: new clients join from a snapshot, clients
+which reconnect are sent what they missed and resend what they made
+offline, and the server trims its log and forgets clients which stay away
+too long. Run it with `npm run example:server` and open
+http://localhost:3000 in several windows.

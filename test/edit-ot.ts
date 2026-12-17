@@ -444,7 +444,7 @@ test("KNOWN GAP: state: remote edit with history:false still moves the local sel
 	Assert.equal(state.selection, {start: 0, end: 1, direction: "none"});
 });
 
-test("KNOWN GAP: state: undo after a remote edit applies a stale inverse and silently corrupts", () => {
+test("state: undo after an edit outside the history takes back the right text", () => {
 	const state = new EditableState({value: "hello"});
 	state.applyEdit(new Edit([5, "", " world", 5]));
 	state.checkpoint();
@@ -454,12 +454,10 @@ test("KNOWN GAP: state: undo after a remote edit applies a stale inverse and sil
 	});
 	Assert.is(state.value, "Xhello world");
 	state.undo();
-	// Correct would be "Xhello". The stale inverse deletes the wrong range
-	// and Edit.apply truncates because it never checks the text length.
-	Assert.is(state.value, "Xhell");
+	Assert.is(state.value, "Xhello");
 });
 
-test("KNOWN GAP: state: local edit after a remote edit throws when history merges into `current`", () => {
+test("state: a local edit after an edit outside the history starts a new group", () => {
 	const state = new EditableState({value: ""});
 	state.applyEdit(new Edit([0, "", "a", 0]));
 	state.applyEdit(new Edit([
@@ -468,10 +466,12 @@ test("KNOWN GAP: state: local edit after a remote edit throws when history merge
 		"Z",
 		1,
 	]), {source: "remote", history: false});
-	Assert.throws(() =>
-		state.applyEdit(new Edit([2, "", "b", 2])), /Length mismatch/);
-	// The value was already updated before history.append threw.
+	state.applyEdit(new Edit([2, "", "b", 2]));
 	Assert.is(state.value, "aZb");
+	state.undo();
+	Assert.is(state.value, "aZ");
+	state.undo();
+	Assert.is(state.value, "Z");
 });
 
 test("KNOWN GAP: Edit.apply does not validate the text it is applied to", () => {

@@ -12,19 +12,19 @@ import type {
 	ReplicaMessage,
 	ReplicaSnapshot,
 	ReplicaVersion,
-} from "@b9g/revise/replica.js";
+} from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 
 /**
  * The first message on every connection is a hello. A new client sends no
- * site, and is given one with a snapshot to start from. A client which
- * reconnects, after any length of time, sends its site and what it has, and
+ * id, and is given one with a snapshot to start from. A client which
+ * reconnects, after any length of time, sends its id and what it has, and
  * is sent what it missed.
  */
 export type ToServer =
-	{type: "hello"; protocol: number; site?: string; version?: ReplicaVersion} |
+	{type: "hello"; protocol: number; id?: string; version?: ReplicaVersion} |
 
 	/** An edit made by the client: sent once, and again after a reconnect. */
 	{type: "edit"; message: ReplicaMessage} |
@@ -33,10 +33,10 @@ export type ToServer =
 	{type: "version"; version: ReplicaVersion};
 
 export type ToClient =
-	{type: "welcome"; site: string; snapshot: ReplicaSnapshot} |
+	{type: "welcome"; id: string; snapshot: ReplicaSnapshot} |
 	{
 		type: "welcome";
-		site: string;
+		id: string;
 
 		/** What the server has, so the client can resend what it lacks. */
 		version: ReplicaVersion;

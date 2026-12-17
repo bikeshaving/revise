@@ -148,7 +148,7 @@ function keyOf(id: ReplicaId): string {
 	return id[0] + "@" + id[1];
 }
 
-function compareIds(a: ReplicaId, b: ReplicaId): number {
+export function compareIds(a: ReplicaId, b: ReplicaId): number {
 	return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }
 
@@ -677,9 +677,15 @@ export class Replica {
 	 * replica had made by then. Any message still to come from it was made
 	 * after it saw the edit.
 	 *
+	 * Nothing at or after `keep` is discarded, so that it can still be
+	 * reverted.
+	 *
 	 * Returns the number of edits discarded.
 	 */
-	trim(versions: Record<string, ReplicaVersion> = {}): number {
+	trim(
+		versions: Record<string, ReplicaVersion> = {},
+		keep?: ReplicaId,
+	): number {
 		// For each other site, what it is known to have integrated.
 		const known = new Map<string, Map<string, number>>();
 		for (const [site, seen] of this[_latest]) {
@@ -713,6 +719,10 @@ export class Replica {
 
 		let k = 0;
 		while (k < this[_log].length) {
+			if (keep && compareIds(this[_log][k].id, keep) >= 0) {
+				break;
+			}
+
 			const [clock, site] = this[_log][k].id;
 			let everywhere = true;
 			for (const covered of known.values()) {

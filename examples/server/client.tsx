@@ -11,7 +11,7 @@ import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
-import type {ReplicaMessage, ReplicaVersion} from "@b9g/revise/replica.js";
+import type {ReplicaMessage, ReplicaVersion} from "@b9g/revise/state.js";
 
 import {covers, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
@@ -141,7 +141,7 @@ class Link {
 
 function *Client(this: Context) {
 	let state: EditableState | undefined;
-	let site: string | undefined;
+	let id: string | undefined;
 	let welcomed = false;
 	let wanted = true;
 	let refused = "";
@@ -170,9 +170,9 @@ function *Client(this: Context) {
 				welcomed = true;
 				attempts = 0;
 				if ("snapshot" in data) {
-					site = data.site;
+					id = data.id;
 					state = new EditableState({
-						site,
+						id,
 						snapshot: data.snapshot,
 						send(message) {
 							unconfirmed.push(message);
@@ -219,12 +219,11 @@ function *Client(this: Context) {
 
 	link.onOpen = () => this.refresh(() => {
 		heard = Date.now();
-		const replica = state && state.replica;
 		link.send({
 			type: "hello",
 			protocol: PROTOCOL,
-			site,
-			version: replica && replica.version,
+			id,
+			version: state && state.version,
 		});
 	});
 	link.onClose = () => {
@@ -235,8 +234,8 @@ function *Client(this: Context) {
 
 	link.connect();
 	const timer = setInterval(() => this.refresh(() => {
-		if (link.open && welcomed && state?.replica) {
-			link.send({type: "version", version: state.replica.version});
+		if (link.open && welcomed && state) {
+			link.send({type: "version", version: state.version});
 		}
 
 		// A connection which has gone quiet is gone, whatever the socket says.
@@ -267,7 +266,7 @@ function *Client(this: Context) {
 		yield (
 			<main data-connected={String(connected)}>
 				<header>
-					<strong>{site ?? "…"}</strong>
+					<strong>{id ?? "…"}</strong>
 					<button
 						onclick={() => this.refresh(() => {
 							wanted = !wanted;

@@ -74,7 +74,7 @@ export function* CollabDemo(
 			online: true,
 			state: new EditableState({
 				value: initial,
-				site: name.toLowerCase(),
+				id: name.toLowerCase(),
 				send: (message) => send(peer, message),
 			}),
 		};
