@@ -811,4 +811,93 @@ collabTest("alone, undo and redo step through the values like a stack", () => {
 	}
 });
 
+collabTest("a saved copy resumes with its history", () => {
+	for (let run = 0; run < 200; run++) {
+		const next = random(run + 7);
+		const original = new EditableState({value: "abcdef", id: "a"});
+		const step = (state: EditableState, roll: number, edit: Edit | null) => {
+			if (roll < 0.5 && edit) {
+				if (roll < 0.25) state.checkpoint();
+				state.applyEdit(edit);
+			} else if (roll < 0.75) {
+				state.undo();
+			} else {
+				state.redo();
+			}
+		};
+		const plan: Array<[number, number, number]> = [];
+		for (let i = 0; i < 60; i++) plan.push([next(), next(), next()]);
+		const editFor = (state: EditableState, a: number, b: number) => {
+			const edit = randomEdit(
+				state.value,
+				(() => {
+					const values = [a, b, a * b, (a + b) / 2, 1 - a, 1 - b];
+					let i = 0;
+					return () => values[i++ % values.length];
+				})(),
+			);
+			return edit.normalize().operations().every((op) => op.type === "retain")
+				? null
+				: edit;
+		};
+		for (let i = 0; i < 30; i++) {
+			const [roll, a, b] = plan[i];
+			step(original, roll, editFor(original, a, b));
+		}
+		const saved = JSON.parse(JSON.stringify(original.save()));
+		const resumed = new EditableState({saved});
+		Assert.is(resumed.id, "a");
+		Assert.is(resumed.value, original.value);
+		for (let i = 30; i < 60; i++) {
+			const [roll, a, b] = plan[i];
+			const where = `run ${run}, step ${i}`;
+			Assert.is(resumed.canUndo(), original.canUndo(), where);
+			Assert.is(resumed.canRedo(), original.canRedo(), where);
+			const edit = editFor(original, a, b);
+			step(original, roll, edit);
+			step(resumed, roll, edit);
+			Assert.is(resumed.value, original.value, where);
+		}
+	}
+});
+
+collabTest("a saved copy resumes among the others", () => {
+	const toA: ReplicaMessage[] = [];
+	const toB: ReplicaMessage[] = [];
+	const a = new EditableState({
+		value: "hello",
+		id: "a",
+		send: (m) => toB.push(m),
+	});
+	const b = new EditableState({
+		value: "hello",
+		id: "b",
+		send: (m) => toA.push(m),
+	});
+	const deliver = (state: EditableState, queue: ReplicaMessage[]) => {
+		for (const message of queue.splice(0)) state.receive(message);
+	};
+	type(a, 5, 0, " world");
+	type(a, 0, 1, "H");
+	deliver(b, toB);
+	type(b, 11, 0, "!");
+	deliver(a, toA);
+	// a reloads: it resumes from its save and goes on as before.
+	const saved = JSON.parse(JSON.stringify(a.save()));
+	const resumed = new EditableState({saved, send: (m) => toB.push(m)});
+	Assert.is(resumed.value, "Hello world!");
+	Assert.ok(resumed.undo());
+	Assert.is(resumed.value, "hello world!");
+	Assert.ok(resumed.undo());
+	Assert.is(resumed.value, "hello!");
+	deliver(b, toB);
+	Assert.is(b.value, "hello!");
+	type(b, 0, 0, ">");
+	deliver(resumed, toA);
+	Assert.ok(resumed.redo());
+	Assert.is(resumed.value, ">hello world!");
+	deliver(b, toB);
+	Assert.is(b.value, ">hello world!");
+});
+
 collabTest.run();

@@ -127,6 +127,49 @@ export interface EditableStateOptions {
 	 * `snapshot()`, instead of starting from `value`.
 	 */
 	snapshot?: ReplicaSnapshot;
+
+	/**
+	 * Resumes this copy, history and all, from what `save()` returned. It is
+	 * the same copy, with the same id: only one may resume a save, or two
+	 * copies would share an id.
+	 */
+	saved?: SavedState;
+}
+
+/**
+ * A copy of the document with its undo history, as plain data, from which it
+ * can be resumed. Each part stores as rows: the snapshot's base and messages,
+ * and a row for each step of the history, which refers to messages by id.
+ */
+export interface SavedState {
+	/** The copy's id, which resuming keeps. */
+	id: string;
+
+	snapshot: ReplicaSnapshot;
+
+	/** The steps of the history, from the bottom of each stack to the top. */
+	history: SavedHistoryStep[];
+}
+
+export interface SavedHistoryStep {
+	/** Which stack the step is on, or "current" for the step being typed. */
+	stack: "undo" | "redo" | "current";
+
+	/** The step's own edits, then the reverts which undid and redid it. */
+	ids: ReplicaId[];
+
+	/** How many of the ids are the step's own edits. */
+	edits: number;
+
+	/** Whether undo or redo passed over the step, which had nothing to take back. */
+	skipped: boolean;
+
+	/**
+	 * The parts of the change which last did, undid or redid the step, if
+	 * nothing from outside the history has changed the document since. Then
+	 * undoing or redoing it needs no rebuilding.
+	 */
+	edit?: Array<string | number>;
 }
 
 function generateId(): string {
@@ -163,12 +206,35 @@ export class EditableState {
 	declare [_canRevertGeneration]: number;
 
 	constructor(options?: EditableStateOptions) {
-		const id = options?.id ?? generateId();
-		this[_replica] = options?.snapshot
-			? Replica.from(id, options.snapshot)
+		const saved = options?.saved;
+		const id = saved ? saved.id : options?.id ?? generateId();
+		const snapshot = saved ? saved.snapshot : options?.snapshot;
+		this[_replica] = snapshot
+			? Replica.from(id, snapshot)
 			: new Replica(id, options?.value ?? "");
 		this[_value] = this[_replica].value;
 		this[_history] = new EditHistory();
+		if (saved) {
+			// Steps saved with their change are exact as they were: nothing has
+			// happened since, and none of the count of outside changes, 0, either.
+			for (const step of saved.history) {
+				const group = {
+					ids: step.ids,
+					edits: step.edits,
+					edit: step.edit ? new Edit(step.edit) : null,
+					mark: step.edit ? 0 : -1,
+					skipped: step.skipped,
+				};
+				if (step.stack === "current") {
+					this[_history].current = group;
+				} else if (step.stack === "undo") {
+					this[_history].undoStack.push(group);
+				} else {
+					this[_history].redoStack.push(group);
+				}
+			}
+		}
+
 		this[_keyer] = new Keyer();
 		this[_selection] = undefined;
 		this[_source] = null;
@@ -368,6 +434,35 @@ export class EditableState {
 	}
 
 	/**
+	 * This copy, with its undo history, as plain data, from which it can be
+	 * resumed with the `saved` option. Only one copy may resume it.
+	 */
+	save(): SavedState {
+		const {current, undoStack, redoStack} = this[_history];
+		const step = (
+			group: HistoryGroup,
+			stack: SavedHistoryStep["stack"],
+		): SavedHistoryStep => ({
+			stack,
+			ids: group.ids.slice(),
+			edits: group.edits,
+			skipped: group.skipped,
+			...(group.mark === this[_foreign] && group.edit !== null
+				? {edit: group.edit.parts.slice()}
+				: {}),
+		});
+		return {
+			id: this.id,
+			snapshot: this.snapshot(),
+			history: [
+				...undoStack.map((group) => step(group, "undo")),
+				...(current ? [step(current, "current")] : []),
+				...redoStack.map((group) => step(group, "redo")),
+			],
+		};
+	}
+
+	/**
 	 * The state of the document, from which a new copy can start with the
 	 * `snapshot` option. It holds the log, so call `trim()` first to keep it
 	 * small.
@@ -459,7 +554,7 @@ export class EditableState {
 	 * changed the value since the group last changed.
 	 */
 	[_hint](group: HistoryGroup): Edit | undefined {
-		return group.mark === this[_foreign]
+		return group.mark === this[_foreign] && group.edit !== null
 			? group.edit.invert().normalize()
 			: undefined;
 	}

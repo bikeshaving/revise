@@ -34,9 +34,10 @@ export interface HistoryGroup {
 
 	/**
 	 * The change which last did, undid or redid the step: at first its own
-	 * edits composed, which also decides what joins it.
+	 * edits composed, which also decides what joins it. Null if it is not
+	 * known, as for a step restored without it.
 	 */
-	edit: Edit;
+	edit: Edit | null;
 
 	/**
 	 * A count of the changes from outside the history, such as remote edits,
@@ -105,6 +106,7 @@ export class EditHistory {
 		if (
 			current &&
 			current.mark === mark &&
+			current.edit !== null &&
 			!isComplex(current.edit) &&
 			!isComplex(edit)
 		) {

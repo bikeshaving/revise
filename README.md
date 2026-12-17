@@ -236,6 +236,14 @@ alice.trim({bob: bobVersion});
 const carol = new EditableState({id: "carol", snapshot: alice.snapshot()});
 ```
 
+**Saving and resuming.** `save(): SavedState` returns this copy with its undo
+history as plain data: `{id, snapshot, history}`, where each step of the
+history is a row, `{stack, ids, edits, skipped, edit?}`, which refers to
+messages by id. The `saved` option resumes the copy from it, history and
+all, so that undo and redo carry on after a reload. A save is one copy: it
+keeps the id, so only one copy may resume it, or two would share an id. To
+start another copy, use `snapshot()` instead.
+
 - `forget(id)` — Stops waiting for a copy which has left for good, so that
   `trim()` can discard what it had not seen. That copy must send nothing
   more; if it comes back, it should start again from a snapshot.
