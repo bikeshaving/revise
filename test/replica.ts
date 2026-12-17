@@ -1,5 +1,6 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
+
 import {consolidate, Edit, factor, Subseq as S} from "../src/edit";
 import {Replica} from "../src/replica";
 import type {ReplicaId, ReplicaMessage, ReplicaVersion} from "../src/replica";
@@ -52,7 +53,10 @@ function pick(text: string, subseq: S.Subseq, included: boolean): string {
 	return result;
 }
 
-function createReference(base: string, ops: Map<string, Op>) {
+function createReference(
+	base: string,
+	ops: Map<string, Op>,
+): {textOf(set: Set<string>): string; problems: string[]} {
 	const key = (set: Set<string>) => Array.from(set).sort().join(",");
 	const unions = new Map<string, Union>();
 	const forms = new Map<string, Lifted>();
@@ -83,7 +87,7 @@ function createReference(base: string, ops: Map<string, Op>) {
 	};
 
 	// Edit `id` against the union string of `set`, which includes all it had seen.
-	const form = (id: string, set: Set<string>): Lifted => {
+	function form(id: string, set: Set<string>): Lifted {
 		const k = id + "|" + key(set);
 		const hit = forms.get(k);
 		if (hit) return hit;
@@ -123,7 +127,7 @@ function createReference(base: string, ops: Map<string, Op>) {
 		}
 		forms.set(k, cur);
 		return cur;
-	};
+	}
 
 	return {
 		textOf(set: Set<string>): string {
@@ -354,7 +358,7 @@ function runs(
 	editChance: number,
 	relay = false,
 	revertChance = 0,
-) {
+): void {
 	seed = 1;
 	for (let r = 0; r < count; r++) {
 		const problem = simulate(
@@ -513,7 +517,12 @@ test("surrogate pairs stay whole when one is replaced and deleted", () => {
  * Two replicas, with a helper which makes a local edit and queues its
  * message, and one which delivers everything queued in both directions.
  */
-function connected(value: string) {
+function connected(value: string): {
+	a: Replica;
+	b: Replica;
+	edit(replica: Replica, edit: Edit | null): ReplicaMessage;
+	sync(): void;
+} {
 	const a = new Replica("a", value);
 	const b = new Replica("b", value);
 	const outbox = new Map<Replica, ReplicaMessage[]>([[a, []], [b, []]]);
@@ -844,6 +853,7 @@ test("trim discards what every replica has, up to a checkpoint", () => {
 	Assert.is(a.trim(), 0, "b's edit had not seen a's");
 	Assert.is(a.trim({b: {}}), 0);
 	Assert.is(a.trim({b: b.version}), 2);
+	Assert.equal(a.trimmed, {a: 1, b: 1});
 	Assert.is(a.size, 0);
 	Assert.ok(a.has(first.id));
 	Assert.is(a.revert([first.id]), null);

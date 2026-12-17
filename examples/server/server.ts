@@ -1,65 +1,73 @@
 /**
  * A collaboration server for one document. Run it with
  *
- *     NODE_PATH=website/node_modules bun examples/server/server.ts
+ *     npm run example:server
  *
- * and open http://localhost:3000 in several windows.
+ * and open http://localhost:3000 in several windows. Set DATA to a file path
+ * to keep the document across restarts, PORT to change the port, and GRACE
+ * to the number of milliseconds a client may stay away before the server
+ * stops waiting for it when trimming.
  *
  * The server is a replica like any other. It integrates each client's edits
- * and passes them on to the other clients. New clients start from a snapshot
- * of its replica; clients which reconnect are sent the edits they missed.
- * Clients report what they have now and then, so the server can trim its log.
+ * and passes them on to the other clients.
+ *
+ * It keeps two things. The history is every edit it has had, in the order
+ * it got them, kept for good (in DATA, if given). The replica holds the
+ * document, and trims its log once every client has caught up, so it stays
+ * small. A client can come back after any length of time, with any edits
+ * made offline: if it had not seen something the replica has trimmed, the
+ * server starts the replica again from the history before taking its edits.
  */
+import {appendFileSync, existsSync, readFileSync} from "node:fs";
+
 import type {ServerWebSocket} from "bun";
+
+import {repositorySource} from "../../scripts/repository-source.ts";
 import {Replica} from "../../src/replica.ts";
 import type {ReplicaMessage, ReplicaVersion} from "../../src/replica.ts";
-import {repositorySource} from "../../scripts/repository-source.ts";
-import {covers} from "./protocol.ts";
+import {covers, includes, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
 
-const replica = new Replica(
-	"server",
-	"Edit me in several windows.\nTake one offline, edit both, and bring it back.\n",
-);
+const START =
+	"Edit me in several windows.\nTake one offline, edit both, and bring it back.\n";
+const DATA = process.env.DATA;
+const GRACE = Number(process.env.GRACE) || 5 * 60 * 1000;
+
+/** Every edit the server has had, in the order it got them. */
+const history: ReplicaMessage[] = [];
+const inHistory = new Set<string>();
+const keyOf = ({id}: ReplicaMessage) => id[0] + "@" + id[1];
+
+function rebuild(): Replica {
+	const replica = new Replica("server", START);
+	for (const message of history) {
+		replica.receive(message);
+	}
+
+	return replica;
+}
+
+if (DATA && existsSync(DATA)) {
+	for (const line of readFileSync(DATA, "utf8").split("\n")) {
+		if (line) {
+			const message: ReplicaMessage = JSON.parse(line);
+			history.push(message);
+			inHistory.add(keyOf(message));
+		}
+	}
+}
+
+let replica = rebuild();
 
 /**
- * Every edit the server has, in the order it got them, to catch up clients
- * which reconnect. An edit goes once every client has it.
- */
-let messages: ReplicaMessage[] = [];
-
-/**
- * The latest version each client has reported. A client which disconnects
- * stays here for a while, because it may come back with edits made offline,
- * which could be concurrent with anything it had not seen.
+ * The latest version each client has reported, which trimming waits for.
+ * A client which disconnects stays here until it has been away for GRACE;
+ * after that, trimming stops waiting for it.
  */
 const versions = new Map<string, ReplicaVersion>();
 
-/**
- * How long a client can stay away before the server stops waiting for it.
- * One which comes back later starts again from a snapshot, and loses the
- * edits it made while it was away.
- */
-const GRACE = Number(process.env.GRACE) || 5 * 60 * 1000;
-
 /** When each disconnected client left. */
 const away = new Map<string, number>();
-
-/** Clients the server has stopped waiting for. */
-const forgotten = new Set<string>();
-
-setInterval(() => {
-	for (const [site, since] of away) {
-		if (Date.now() - since > GRACE) {
-			away.delete(site);
-			versions.delete(site);
-			forgotten.add(site);
-			replica.forget(site);
-		}
-	}
-
-	trim();
-}, Math.min(GRACE, 10_000));
 
 type Socket = ServerWebSocket<{site?: string}>;
 const sockets = new Set<Socket>();
@@ -70,73 +78,104 @@ function send(socket: Socket, data: ToClient): void {
 
 function trim(): void {
 	replica.trim(Object.fromEntries(versions));
-	const reports = Array.from(versions.values());
-	messages = messages.filter(
-		(message) => !reports.every((version) => covers(version, message.id)),
-	);
 }
 
+setInterval(() => {
+	for (const [site, since] of away) {
+		if (Date.now() - since > GRACE) {
+			away.delete(site);
+			versions.delete(site);
+			replica.forget(site);
+		}
+	}
+
+	trim();
+}, Math.min(GRACE, 10_000));
+
 function onMessage(socket: Socket, data: ToServer): void {
+	if (data.type !== "hello" && socket.data.site == null) {
+		// Nothing counts before the handshake.
+		return;
+	}
+
 	switch (data.type) {
 		case "hello": {
-			if (data.site == null || forgotten.has(data.site)) {
+			if (data.protocol !== PROTOCOL) {
+				send(socket, {
+					type: "refused",
+					reason: `The server speaks protocol ${PROTOCOL}, not ${data.protocol}. Reload the page.`,
+				});
+				socket.close();
+				return;
+			}
+
+			if (data.site == null) {
 				const site = crypto.randomUUID().slice(0, 8);
 				socket.data.site = site;
 				// The new client has whatever the snapshot has.
 				versions.set(site, replica.version);
 				send(socket, {type: "welcome", site, snapshot: replica.snapshot()});
-			} else {
-				socket.data.site = data.site;
-				away.delete(data.site);
-				const version = data.version ?? {};
-				versions.set(data.site, version);
-				send(socket, {
-					type: "welcome",
-					site: data.site,
-					version: replica.version,
-					messages: messages.filter((message) => !covers(version, message.id)),
-				});
+				return;
 			}
-			break;
+
+			// A client which comes back, perhaps after the server forgot it or
+			// restarted. Its edits may be concurrent with any edit it had not
+			// seen, so the replica needs everything it had not seen.
+			const version = data.version ?? {};
+			if (!includes(version, replica.trimmed)) {
+				replica = rebuild();
+				// The new replica has heard from every client in the history,
+				// including ones the server had stopped waiting for.
+				for (const message of history) {
+					const site = message.id[1];
+					if (site !== data.site && !versions.has(site)) {
+						replica.forget(site);
+					}
+				}
+			}
+
+			socket.data.site = data.site;
+			away.delete(data.site);
+			versions.set(data.site, version);
+			send(socket, {
+				type: "welcome",
+				site: data.site,
+				version: replica.version,
+				messages: history.filter((message) => !covers(version, message.id)),
+			});
+			return;
 		}
 
 		case "edit": {
 			const {message} = data;
-			if (forgotten.has(message.id[1])) {
-				// Made before the server forgot its site: it could be concurrent
-				// with edits already trimmed.
-				break;
-			} else if (
-				replica.has(message.id) || messages.some((m) => sameId(m, message))
-			) {
+			const key = keyOf(message);
+			if (inHistory.has(key)) {
 				// A client resends edits after reconnecting, in case they were lost.
-				break;
+				return;
+			}
+
+			history.push(message);
+			inHistory.add(key);
+			if (DATA) {
+				appendFileSync(DATA, JSON.stringify(message) + "\n");
 			}
 
 			replica.receive(message);
-			messages.push(message);
 			for (const other of sockets) {
 				if (other !== socket && other.data.site) {
 					send(other, {type: "edit", message});
 				}
 			}
-			break;
+			return;
 		}
 
 		case "version": {
-			if (socket.data.site) {
-				versions.set(socket.data.site, data.version);
-				trim();
-			}
-
+			versions.set(socket.data.site!, data.version);
+			trim();
 			send(socket, {type: "version", version: replica.version});
-			break;
+			return;
 		}
 	}
-}
-
-function sameId(a: ReplicaMessage, b: ReplicaMessage): boolean {
-	return a.id[0] === b.id[0] && a.id[1] === b.id[1];
 }
 
 const build = await Bun.build({
@@ -172,7 +211,7 @@ const server = Bun.serve<{site?: string}>({
 			return Response.json({
 				value: replica.value,
 				size: replica.size,
-				messages: messages.length,
+				history: history.length,
 				clients: versions.size,
 			});
 		}
@@ -180,6 +219,10 @@ const server = Bun.serve<{site?: string}>({
 		return new Response(page);
 	},
 	websocket: {
+		// The server pings each socket, and closes one which stops answering,
+		// such as a laptop which went to sleep.
+		idleTimeout: 30,
+		sendPings: true,
 		open(socket) {
 			sockets.add(socket);
 		},
@@ -195,4 +238,7 @@ const server = Bun.serve<{site?: string}>({
 	},
 });
 
-console.log(`Listening on http://localhost:${server.port}`);
+console.info(
+	`Listening on http://localhost:${server.port}` +
+		(DATA ? `, keeping the document in ${DATA}` : ""),
+);

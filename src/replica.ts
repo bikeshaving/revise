@@ -580,6 +580,79 @@ export class Replica {
 		return Object.fromEntries(this[_version]);
 	}
 
+	/**
+	 * The edits which trim() has discarded, as a version. A replica can take
+	 * a message from another only if that one had integrated all of these;
+	 * otherwise, start a replica again from the full history.
+	 */
+	get trimmed(): ReplicaVersion {
+		return Object.fromEntries(this[_trimmed]);
+	}
+
+	/**
+	 * Starts a replica from another's snapshot. The new replica needs a site
+	 * which no other replica of the document uses, and the others must count
+	 * it in their calls to `trim()` from then on.
+	 */
+	static from(site: string, snapshot: ReplicaSnapshot): Replica {
+		const replica = new Replica(site, snapshot.value);
+		replica[_clock] = snapshot.clock;
+		for (const site in snapshot.trimmed) {
+			replica[_trimmed].set(site, snapshot.trimmed[site]);
+			replica[_version].set(site, snapshot.trimmed[site]);
+		}
+
+		// An edit comes after its parents in the order they were integrated.
+		for (const {id, parents, edit, applied} of snapshot.log) {
+			const entry: Entry = {
+				id,
+				key: keyOf(id),
+				parents,
+				edit: new Edit(edit),
+				seen: replica[_seenOf](id, parents),
+				applied: new Edit(applied),
+				live: false,
+			};
+			replica[_order].push(entry);
+			replica[_known].set(entry.key, entry);
+		}
+
+		// The union string starts as the document alone, with every edit
+		// folded. An edit which arrives not having seen one of them rebuilds it.
+		replica[_log] = replica[_order]
+			.slice().sort((a, b) => compareIds(a.id, b.id));
+		for (const entry of replica[_log]) {
+			const [clock, site] = entry.id;
+			let entries = replica[_sites].get(site);
+			if (!entries) {
+				replica[_sites].set(site, (entries = []));
+			}
+
+			entries.push(entry);
+			replica[_version].set(site, clock);
+			replica[_folded].set(site, clock);
+		}
+
+		for (const id of snapshot.heads) {
+			replica[_heads].set(keyOf(id), id);
+		}
+
+		for (const other in snapshot.latest) {
+			const seen = new Map(Object.entries(snapshot.latest[other]));
+			replica[_latest].set(other, seen);
+			if (other !== site) {
+				replica[_peers].set(other, {
+					seen,
+					unseen: replica[_countUnseen](seen),
+					limit: MIN_LIMIT,
+				});
+			}
+		}
+
+		replica[_waiting] = snapshot.waiting.slice();
+		return replica;
+	}
+
 	/** Whether this replica has integrated the edit with the given id. */
 	has(id: ReplicaId): boolean {
 		return (
@@ -733,70 +806,6 @@ export class Replica {
 			})),
 			waiting: this[_waiting].slice(),
 		};
-	}
-
-	/**
-	 * Starts a replica from another's snapshot. The new replica needs a site
-	 * which no other replica of the document uses, and the others must count
-	 * it in their calls to `trim()` from then on.
-	 */
-	static from(site: string, snapshot: ReplicaSnapshot): Replica {
-		const replica = new Replica(site, snapshot.value);
-		replica[_clock] = snapshot.clock;
-		for (const site in snapshot.trimmed) {
-			replica[_trimmed].set(site, snapshot.trimmed[site]);
-			replica[_version].set(site, snapshot.trimmed[site]);
-		}
-
-		// An edit comes after its parents in the order they were integrated.
-		for (const {id, parents, edit, applied} of snapshot.log) {
-			const entry: Entry = {
-				id,
-				key: keyOf(id),
-				parents,
-				edit: new Edit(edit),
-				seen: replica[_seenOf](id, parents),
-				applied: new Edit(applied),
-				live: false,
-			};
-			replica[_order].push(entry);
-			replica[_known].set(entry.key, entry);
-		}
-
-		// The union string starts as the document alone, with every edit
-		// folded. An edit which arrives not having seen one of them rebuilds it.
-		replica[_log] = replica[_order]
-			.slice().sort((a, b) => compareIds(a.id, b.id));
-		for (const entry of replica[_log]) {
-			const [clock, site] = entry.id;
-			let entries = replica[_sites].get(site);
-			if (!entries) {
-				replica[_sites].set(site, (entries = []));
-			}
-
-			entries.push(entry);
-			replica[_version].set(site, clock);
-			replica[_folded].set(site, clock);
-		}
-
-		for (const id of snapshot.heads) {
-			replica[_heads].set(keyOf(id), id);
-		}
-
-		for (const other in snapshot.latest) {
-			const seen = new Map(Object.entries(snapshot.latest[other]));
-			replica[_latest].set(other, seen);
-			if (other !== site) {
-				replica[_peers].set(other, {
-					seen,
-					unseen: replica[_countUnseen](seen),
-					limit: MIN_LIMIT,
-				});
-			}
-		}
-
-		replica[_waiting] = snapshot.waiting.slice();
-		return replica;
 	}
 
 	/**
