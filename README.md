@@ -221,9 +221,13 @@ reach it, that part can go:
   says what it had seen. Every copy of the document must be accounted for one
   way or the other, or nothing is discarded. A state which has never had
   company can trim with no versions.
-- `snapshot(): ReplicaSnapshot` — The document's state, safe to send as JSON.
-  The `snapshot` option starts a new copy from it, without the edits before
-  it. The others must account for the new copy in `trim()` from then on.
+- `snapshot(): ReplicaSnapshot` — The document as `{base, trimmed, messages}`:
+  the text with exactly the trimmed edits, which is the same for every copy
+  trimmed to that version, and every other edit as the message which carried
+  it. It is plain data, which stores as rows: a base for each version trimmed
+  to, and a message for each edit. The `snapshot` option starts a new copy
+  from it, by taking the messages in turn. The others must account for the
+  new copy in `trim()` from then on.
 
 ```js
 // Each copy shares its version now and then, for instance with messages.

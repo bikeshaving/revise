@@ -74,28 +74,20 @@ export type ReplicaVersion = Record<string, number>;
  * edits before it. Safe to pass through JSON.
  */
 export interface ReplicaSnapshot {
-	value: string;
-	clock: number;
+	/**
+	 * The document with exactly the edits in `trimmed`. Every replica which
+	 * has trimmed to the same version has the same base.
+	 */
+	base: string;
 
-	/** The edits discarded by `trim()`, as a version. */
+	/** The edits which `base` holds, as a version. */
 	trimmed: ReplicaVersion;
 
-	/** For each site, what the latest edit from it had seen. */
-	latest: Record<string, ReplicaVersion>;
-	heads: ReplicaId[];
-
 	/**
-	 * The edits in the order the replica integrated them. `applied` is the
-	 * change each made to the replica's document at the time.
+	 * Every other edit, as the message which carried it, in the order of
+	 * their ids, which puts each after its parents.
 	 */
-	log: Array<{
-		id: ReplicaId;
-		parents: ReplicaId[];
-		edit?: Array<string | number>;
-		revert?: ReplicaId[];
-		applied: Array<string | number>;
-	}>;
-	waiting: ReplicaMessage[];
+	messages: ReplicaMessage[];
 }
 
 /** For each site, the highest clock from that site which an edit had seen. */
@@ -717,75 +709,28 @@ export class Replica {
 	}
 
 	/**
-	 * Starts a replica from another's snapshot. The new replica needs a site
-	 * which no other replica of the document uses, and the others must count
-	 * it in their calls to `trim()` from then on.
+	 * Starts a replica from a snapshot, by taking each of its messages in
+	 * turn. A new replica needs a site which no other replica of the document
+	 * uses, and the others must count it in their calls to `trim()` from then
+	 * on.
 	 */
 	static from(site: string, snapshot: ReplicaSnapshot): Replica {
-		const replica = new Replica(site, snapshot.value);
-		replica[_clock] = snapshot.clock;
-		for (const site in snapshot.trimmed) {
-			replica[_trimmed].set(site, snapshot.trimmed[site]);
-			replica[_version].set(site, snapshot.trimmed[site]);
-		}
-
-		for (const {id, parents, edit, applied} of snapshot.log) {
-			replica[_order].push({
-				id,
-				parents,
-				edit: edit ? new Edit(edit) : null,
-				reverts: null,
-				revertedBy: null,
-				seen: undefined!,
-				applied: new Edit(applied),
-				live: false,
-			});
-		}
-
-		// The union string starts as the document alone, with every edit
-		// folded. An edit which arrives not having seen one of them rebuilds it.
-		replica[_log] = replica[_order]
-			.slice().sort((a, b) => compareIds(a.id, b.id));
-
-		// An edit comes after its parents in the order they were integrated.
-		for (let i = 0; i < replica[_order].length; i++) {
-			const entry = replica[_order][i];
-			entry.seen = replica[_seenOf](entry.id, entry.parents);
-			const targets = snapshot.log[i].revert;
-			if (targets) {
-				replica[_link](entry, targets);
-			}
-		}
-
-		for (const entry of replica[_log]) {
-			const [clock, site] = entry.id;
-			let entries = replica[_sites].get(site);
-			if (!entries) {
-				replica[_sites].set(site, (entries = []));
-			}
-
-			entries.push(entry);
-			replica[_version].set(site, clock);
-			replica[_folded].set(site, clock);
-		}
-
-		for (const id of snapshot.heads) {
+		const replica = new Replica(site, snapshot.base);
+		// The latest edit from each site in the base is a head: an edit made
+		// on the base has seen them, and everything they had.
+		for (const other in snapshot.trimmed) {
+			const clock = snapshot.trimmed[other];
+			const id: ReplicaId = [clock, other];
+			replica[_trimmed].set(other, clock);
+			replica[_version].set(other, clock);
 			replica[_heads].set(keyOf(id), id);
+			replica[_clock] = Math.max(replica[_clock], clock);
 		}
 
-		for (const other in snapshot.latest) {
-			const seen = new Map(Object.entries(snapshot.latest[other]));
-			replica[_latest].set(other, seen);
-			if (other !== site) {
-				replica[_peers].set(other, {
-					seen,
-					unseen: replica[_countUnseen](seen),
-					limit: MIN_LIMIT,
-				});
-			}
+		for (const message of snapshot.messages) {
+			replica.receive(message);
 		}
 
-		replica[_waiting] = snapshot.waiting.slice();
 		return replica;
 	}
 
@@ -944,31 +889,38 @@ export class Replica {
 	}
 
 	/**
-	 * The state of this replica, from which another can start with
-	 * `Replica.from()`. It holds the log, so call `trim()` first to keep it
-	 * small.
+	 * The document as a base and the messages since, from which another
+	 * replica can start with `Replica.from()`. Each part is plain data, which
+	 * stores as rows: a base for each version trimmed to, and a message for
+	 * each edit. It holds the log, so call `trim()` first to keep it small.
 	 */
 	snapshot(): ReplicaSnapshot {
+		// The document before the log, from the changes the edits in it made
+		// here, in the order they were integrated.
+		let base = this.value;
+		const order = this[_order];
+		if (order.length) {
+			let changes = order[0].applied;
+			for (let i = 1; i < order.length; i++) {
+				changes = changes.compose(order[i].applied);
+			}
+
+			base = unapply(changes, base);
+		}
+
 		return {
-			value: this.value,
-			clock: this[_clock],
+			base,
 			trimmed: Object.fromEntries(this[_trimmed]),
-			latest: Object.fromEntries(
-				Array.from(this[_latest], ([site, seen]) => [
-					site,
-					Object.fromEntries(seen),
-				]),
-			),
-			heads: Array.from(this[_heads].values()),
-			log: this[_order].map((entry) => ({
-				id: entry.id,
-				parents: entry.parents,
-				...(entry.edit
-					? {edit: entry.edit.parts.slice()}
-					: {revert: entry.reverts!.map((target) => target.id)}),
-				applied: entry.applied.parts.slice(),
-			})),
-			waiting: this[_waiting].slice(),
+			messages: [
+				...this[_log].map((entry) => ({
+					id: entry.id,
+					parents: entry.parents,
+					...(entry.edit
+						? {edit: entry.edit.parts.slice()}
+						: {revert: entry.reverts!.map((target) => target.id)}),
+				})),
+				...this[_waiting],
+			],
 		};
 	}
 
@@ -1109,6 +1061,8 @@ export class Replica {
 			applied: undefined!,
 			live: true,
 		};
+		// As in integrating a revert, the document as it is comes first.
+		void this.value;
 		this[_link](probe, targets.map((target) => target.id));
 		try {
 			const rebuilt = this[_segmentsFor](closure(targets));
@@ -1331,6 +1285,9 @@ export class Replica {
 		}
 
 		if (message.revert) {
+			// The document as it is, before linking the revert changes what the
+			// union string shows: rebuilding rewinds from it.
+			void this.value;
 			this[_link](entry, message.revert);
 		}
 

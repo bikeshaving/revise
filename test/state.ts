@@ -583,7 +583,10 @@ collabTest("copies which undo and redo at random converge", () => {
 			`run ${run}: ${JSON.stringify(values)}`,
 		);
 		for (const state of states) {
-			Assert.is(state.snapshot().value, state.value);
+			Assert.is(
+				new EditableState({snapshot: state.snapshot()}).value,
+				state.value,
+			);
 		}
 	}
 });

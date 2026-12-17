@@ -801,6 +801,19 @@ test("KNOWN GAP: typing backward at the same place interleaves", () => {
  * other keeps everything. Trimming must change nothing that can be seen.
  * Returns a description of the first problem and the number of edits trimmed.
  */
+/**
+ * Whether two messages carry the same edit. A replica which started from a
+ * trimmed base may name more parents, which imply nothing more.
+ */
+function sameMessage(
+	a: ReplicaMessage | undefined,
+	b: ReplicaMessage | undefined,
+): boolean {
+	const essence = (m: ReplicaMessage | undefined) =>
+		m && JSON.stringify([m.id, m.edit, m.revert]);
+	return essence(a) === essence(b);
+}
+
 function simulateTrim(
 	nReplicas: number,
 	nSteps: number,
@@ -849,7 +862,10 @@ function simulateTrim(
 				const ids = [recent[ri(recent.length)].id];
 				const result = trimming[i].revert(ids);
 				const other = keeping[i].revert(ids);
-				if (JSON.stringify(result) !== JSON.stringify(other)) {
+				if (
+					JSON.stringify(result?.edit) !== JSON.stringify(other?.edit) ||
+					!sameMessage(result?.message, other?.message)
+				) {
 					return [
 						"revert differs from the replica which keeps everything",
 						trimmed,
@@ -864,7 +880,7 @@ function simulateTrim(
 			const edit = randomEdit(text, fresh);
 			if (!edit) continue;
 			const message = trimming[i].edit(edit);
-			if (JSON.stringify(message) !== JSON.stringify(keeping[i].edit(edit))) {
+			if (!sameMessage(message, keeping[i].edit(edit))) {
 				return ["a local edit made a different message", trimmed];
 			}
 			messages.push(message);
@@ -1022,6 +1038,33 @@ test("a replica which joins from a snapshot takes part like any other", () => {
 	Assert.is(a.value, "Hello world!");
 	Assert.is(b.value, "Hello world!");
 	Assert.is(c.value, "Hello world!");
+});
+
+test("a snapshot is a base and the messages since, the same for each replica", () => {
+	const {a, b, sync, edit, revert} = connected("hello");
+	const typed = edit(a, new Edit([5, "", " world", 5]));
+	edit(b, new Edit([0, "h", "H", 5]));
+	sync();
+	revert(a, [typed.id]);
+	sync();
+	edit(b, new Edit([5, "", "!", 5]));
+	sync();
+	// Untrimmed, the base is the starting document.
+	const before = a.snapshot();
+	Assert.is(before.base, "hello");
+	Assert.equal(before.trimmed, {});
+	Assert.is(before.messages.length, 4);
+	// Trimmed to the same version, two replicas have the same base.
+	a.trim({b: b.version});
+	b.trim({a: a.version});
+	const [sa, sb] = [a.snapshot(), b.snapshot()];
+	Assert.equal(sa.trimmed, sb.trimmed);
+	Assert.is(sa.base, sb.base);
+	// Restoring replays the messages onto the base.
+	for (const snapshot of [before, sa, sb]) {
+		const c = Replica.from("c", JSON.parse(JSON.stringify(snapshot)));
+		Assert.is(c.value, a.value);
+	}
 });
 
 test("a site which falls far behind catches up", () => {
