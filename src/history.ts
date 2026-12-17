@@ -45,6 +45,13 @@ export interface HistoryGroup {
 	 * `edit` is exactly what undoing or redoing the step changes.
 	 */
 	mark: number;
+
+	/**
+	 * Whether undo or redo passed over the step, which had nothing left to
+	 * take back, such as text which someone else had since deleted. It is
+	 * where it was, so the next step the other way moves it back unchanged.
+	 */
+	skipped: boolean;
 }
 
 /**
@@ -108,7 +115,7 @@ export class EditHistory {
 		}
 
 		this.checkpoint();
-		this.current = {ids: [id], edits: 1, edit, mark};
+		this.current = {ids: [id], edits: 1, edit, mark, skipped: false};
 	}
 
 	canUndo(): boolean {
@@ -158,8 +165,14 @@ function step(
 	revert: Revert,
 ): boolean {
 	for (let group = from.pop(); group; group = from.pop()) {
-		const result = revert(group);
 		to.push(group);
+		if (group.skipped) {
+			// Passed over the other way, so it never moved: back it goes.
+			group.skipped = false;
+			continue;
+		}
+
+		const result = revert(group);
 		if (result) {
 			group.ids.push(result.id);
 			group.edit = result.edit;
@@ -167,8 +180,7 @@ function step(
 			return true;
 		}
 
-		// Nothing is left of it to revert, such as text which someone else
-		// has since deleted.
+		group.skipped = true;
 	}
 
 	return false;

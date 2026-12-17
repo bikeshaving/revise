@@ -717,6 +717,30 @@ collabTest("redo after a remote edit takes back restored text again", () => {
 	Assert.is(b.value, "aZ!");
 });
 
+collabTest("redo leaves a group which undo passed over where it was", () => {
+	const [a, b] = pair("");
+	type(a, 0, 0, "x");
+	type(a, 1, 0, "y");
+	// Bob deletes Alice's "y", so her undo passes over it to her "x".
+	type(b, 1, 1, "");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "");
+	// Bob takes his deletion back, so "y" is there again.
+	Assert.ok(b.undo());
+	Assert.is(a.value, "y");
+	Assert.ok(a.canRedo());
+	Assert.ok(a.redo());
+	Assert.is(a.value, "xy");
+	// Nothing is left to redo, and redo does not take "y" back.
+	Assert.not.ok(a.canRedo());
+	Assert.not.ok(a.redo());
+	Assert.is(a.value, "xy");
+	// The "y" group is back in its place, for undo to take back.
+	Assert.ok(a.undo());
+	Assert.is(a.value, "x");
+	Assert.is(b.value, "x");
+});
+
 /** A small deterministic PRNG, so that failures can be replayed. */
 function random(seed: number): () => number {
 	return () => {

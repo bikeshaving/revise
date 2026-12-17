@@ -473,6 +473,10 @@ export class EditableState {
 		let result = this[_canRevertCache].get(kind);
 		if (result === undefined) {
 			result = groups.some((group) => {
+				if (group.skipped) {
+					return false;
+				}
+
 				const hint = this[_hint](group);
 				return hint
 					? hint.parts.length > 1
