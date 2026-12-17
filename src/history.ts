@@ -1,5 +1,15 @@
-import type {Edit} from "./edit.js";
+import {Edit} from "./edit.js";
 import type {EditId} from "./merge.js";
+
+/**
+ * An edit equal to `edit` whose strings share nothing with any other string.
+ * Composing builds each string out of slices of the last, and engines keep
+ * what a slice came from alive, so a group's edit would otherwise hold every
+ * intermediate string of its typing.
+ */
+function compact(edit: Edit): Edit {
+	return new Edit(JSON.parse(JSON.stringify(edit.parts)));
+}
 
 // TODO: Figure out if these make sense as Edit methods.
 function isNoop(edit: Edit): boolean {
@@ -86,6 +96,10 @@ export class EditHistory {
 
 	checkpoint(): void {
 		if (this.current) {
+			if (this.current.edit !== null) {
+				this.current.edit = compact(this.current.edit);
+			}
+
 			this.undoStack.push(this.current);
 			this.current = undefined;
 		}
@@ -177,7 +191,7 @@ function step(
 		const result = revert(group);
 		if (result) {
 			group.ids.push(result.id);
-			group.edit = result.edit;
+			group.edit = compact(result.edit);
 			group.mark = result.mark;
 			return true;
 		}

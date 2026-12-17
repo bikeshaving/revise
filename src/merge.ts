@@ -63,32 +63,6 @@ export interface Seen {
 	[Symbol.iterator](): Iterator<[string, number]>;
 }
 
-/**
- * What an edit had seen: what is in `base`, and the edits from its own site
- * up to its own clock. Consecutive edits from one site, which have seen
- * nothing new in between, share their base.
- */
-class Successor implements Seen {
-	readonly base: Map<string, number>;
-	readonly site: string;
-	readonly clock: number;
-
-	constructor(base: Map<string, number>, site: string, clock: number) {
-		this.base = base;
-		this.site = site;
-		this.clock = clock;
-	}
-
-	get(site: string): number | undefined {
-		return site === this.site ? this.clock : this.base.get(site);
-	}
-
-	*[Symbol.iterator](): Iterator<[string, number]> {
-		yield *this.base;
-		yield [this.site, this.clock];
-	}
-}
-
 /** A union string rebuilt from log position `k`, with the edits `keep` kept live. */
 export interface Rebuilt {
 	k: number;
@@ -96,12 +70,25 @@ export interface Rebuilt {
 	segments: Segment[];
 }
 
-export interface Entry {
-	id: EditId;
-	parents: EditId[];
+/**
+ * An edit in the log. It is also what the edit had seen: what is in `base`,
+ * and the edits from its own copy up to its own clock. Consecutive edits from
+ * one copy, which have seen nothing new in between, share their base.
+ */
+export class Entry implements Seen {
+	readonly id: EditId;
 
-	/** The edit, against its author's document; null for a revert. */
-	edit: Edit | null;
+	/**
+	 * The latest edits the author had seen, or null for the usual case: the
+	 * previous edit from the same copy alone.
+	 */
+	readonly parents: EditId[] | null;
+
+	/**
+	 * The parts of the edit, against its author's document; null for a
+	 * revert. Parts, not an Edit, to keep the entry small.
+	 */
+	edit: Array<string | number> | null;
 
 	/** For a revert, the edits it reverts. */
 	reverts: Entry[] | null;
@@ -109,17 +96,42 @@ export interface Entry {
 	/** The reverts of this edit. It is active unless one of them is. */
 	revertedBy: Entry[] | null;
 
-	/** For each site, the highest clock from that site which this edit has seen. */
-	seen: Seen;
+	/** What the edit had seen from every copy other than its own. */
+	readonly base: Map<string, number>;
 
 	/**
 	 * The change this edit made to this copy's document when it was
 	 * integrated. Undoing these, latest first, rewinds the document.
 	 */
-	applied: Edit;
+	applied: Array<string | number>;
 
 	/** Whether the union string still records which characters are this edit's. */
 	live: boolean;
+
+	constructor(
+		id: EditId,
+		parents: EditId[] | null,
+		edit: Array<string | number> | null,
+		base: Map<string, number>,
+	) {
+		this.id = id;
+		this.parents = parents;
+		this.edit = edit;
+		this.reverts = null;
+		this.revertedBy = null;
+		this.base = base;
+		this.applied = undefined!;
+		this.live = true;
+	}
+
+	get(site: string): number | undefined {
+		return site === this.id[1] ? this.id[0] : this.base.get(site);
+	}
+
+	*[Symbol.iterator](): Iterator<[string, number]> {
+		yield *this.base;
+		yield [this.id[1], this.id[0]];
+	}
 }
 
 /**
@@ -328,7 +340,7 @@ function lift(
 	all: boolean,
 	length?: number,
 ): Edit | undefined {
-	const {id, seen} = entry;
+	const {id} = entry;
 	const want = length !== undefined;
 	const insertSeq: S.Subseq = [];
 	const deleteSeq: S.Subseq = [];
@@ -346,7 +358,7 @@ function lift(
 	// author's nth character it sits immediately behind that character.
 	let i = 0;
 	let offset = 0;
-	for (const op of entry.edit!.operations()) {
+	for (const op of new Edit(entry.edit!).operations()) {
 		if (op.type === "insert") {
 			if (offset > 0) {
 				split(segments, i++, offset);
@@ -389,7 +401,7 @@ function lift(
 			}
 
 			let segment = segments[i];
-			const visible = all ? isVisible(segment) : isVisibleIn(segment, seen);
+			const visible = all ? isVisible(segment) : isVisibleIn(segment, entry);
 			if (!visible) {
 				if (want && isVisible(segment)) {
 					pass(segment.text.length, false);
@@ -728,25 +740,37 @@ export function snapshotLog(log: Log): StateSnapshot {
 	let base = readValue(log);
 	const order = log.order;
 	if (order.length) {
-		let changes = order[0].applied;
+		let changes = new Edit(order[0].applied);
 		for (let i = 1; i < order.length; i++) {
-			changes = changes.compose(order[i].applied);
+			changes = changes.compose(new Edit(order[i].applied));
 		}
 
 		base = unapply(changes, base);
+	}
+
+	// The previous edit from each copy, for entries which leave it implied.
+	const previous = new Map<string, EditId>();
+	for (const [site, clock] of log.trimmed) {
+		previous.set(site, [clock, site]);
 	}
 
 	return {
 		base,
 		trimmed: Object.fromEntries(log.trimmed),
 		messages: [
-			...log.entries.map((entry) => ({
-				id: entry.id,
-				parents: entry.parents,
-				...(entry.edit
-					? {edit: entry.edit.parts.slice()}
-					: {revert: entry.reverts!.map((target) => target.id)}),
-			})),
+			// The log holds each copy's edits in order, so the previous edit
+			// from a copy is the last one passed.
+			...log.entries.map((entry) => {
+				const parents = entry.parents ?? [previous.get(entry.id[1])!];
+				previous.set(entry.id[1], entry.id);
+				return {
+					id: entry.id,
+					parents,
+					...(entry.edit
+						? {edit: entry.edit.slice()}
+						: {revert: entry.reverts!.map((target) => target.id)}),
+				};
+			}),
 			...log.waiting,
 		],
 	};
@@ -957,16 +981,7 @@ function previewRevert(
 	}
 
 	// A revert which is not in the log, linked to its targets for now.
-	const probe: Entry = {
-		id: [log.clock + 1, log.id],
-		parents: [],
-		edit: null,
-		reverts: null,
-		revertedBy: null,
-		seen: new Map<string, number>(),
-		applied: undefined!,
-		live: true,
-	};
+	const probe = new Entry([log.clock + 1, log.id], [], null, new Map());
 	// As in integrating a revert, the value as it is comes first.
 	void readValue(log);
 	link(log, probe, targets.map((target) => target.id));
@@ -1078,22 +1093,22 @@ function windowStart(log: Log, k: number): number {
  * and everything trim() discarded, which every edit still to come has
  * seen.
  */
-function seenOf(log: Log, id: EditId, parents: EditId[]): Seen {
+function seenOf(log: Log, id: EditId, parents: EditId[]): Map<string, number> {
 	// The usual case, typing: the edit's only parent is the last edit from
-	// the same site, so it has seen what that one had, and that edit.
+	// the same copy, so it has seen what that one had, and that edit.
 	if (parents.length === 1 && parents[0][1] === id[1]) {
 		const parent = entryOf(log, parents[0]);
-		if (parent && parent.seen instanceof Successor) {
+		if (parent) {
 			let covered = true;
 			for (const [site, clock] of log.trimmed) {
-				if ((parent.seen.get(site) ?? 0) < clock) {
+				if ((parent.get(site) ?? 0) < clock) {
 					covered = false;
 					break;
 				}
 			}
 
 			if (covered) {
-				return new Successor(parent.seen.base, id[1], id[0]);
+				return parent.base;
 			}
 		}
 	}
@@ -1105,7 +1120,7 @@ function seenOf(log: Log, id: EditId, parents: EditId[]): Seen {
 			continue;
 		}
 
-		for (const [site, clock] of entry.seen) {
+		for (const [site, clock] of entry) {
 			if ((seen.get(site) ?? 0) < clock) {
 				seen.set(site, clock);
 			}
@@ -1113,7 +1128,7 @@ function seenOf(log: Log, id: EditId, parents: EditId[]): Seen {
 	}
 
 	seen.delete(id[1]);
-	return new Successor(seen, id[1], id[0]);
+	return seen;
 }
 
 function integrate(
@@ -1123,16 +1138,22 @@ function integrate(
 	rebuilt?: Rebuilt,
 ): Edit {
 	const {id, parents} = message;
-	const entry: Entry = {
+	const own = log.sites.get(id[1]);
+	const last = own ? own[own.length - 1].id : undefined;
+	const trimmed = log.trimmed.get(id[1]);
+	const previous =
+		last ?? (trimmed === undefined ? undefined : [trimmed, id[1]]);
+	const implied =
+		parents.length === 1 &&
+		previous !== undefined &&
+		parents[0][0] === previous[0] &&
+		parents[0][1] === previous[1];
+	const entry = new Entry(
 		id,
-		parents,
-		edit: message.edit ? new Edit(message.edit) : null,
-		reverts: null,
-		revertedBy: null,
-		seen: seenOf(log, id, parents),
-		applied: undefined!,
-		live: true,
-	};
+		implied ? null : parents,
+		message.edit ? new Edit(message.edit).parts : null,
+		seenOf(log, id, parents),
+	);
 
 	// An edit whose parents are exactly this copy's heads has seen
 	// everything here, and its id is greater than all of them.
@@ -1152,7 +1173,7 @@ function integrate(
 
 	log.heads.set(keyOf(id), id);
 	log.version.set(id[1], id[0]);
-	log.latest.set(id[1], entry.seen);
+	log.latest.set(id[1], entry);
 	log.clock = Math.max(log.clock, id[0]);
 	let entries = log.sites.get(id[1]);
 	if (!entries) {
@@ -1163,7 +1184,7 @@ function integrate(
 	entries.push(entry);
 
 	// Every other site's latest edit had not seen this one.
-	const unseen = direct ? 0 : countUnseen(log, entry.seen);
+	const unseen = direct ? 0 : countUnseen(log, entry);
 	for (const [site, peer] of log.peers) {
 		if (site !== id[1]) {
 			peer.unseen++;
@@ -1175,12 +1196,12 @@ function integrate(
 		// so let it fall twice as far behind before folding without it.
 		const peer = log.peers.get(id[1]);
 		if (peer) {
-			peer.seen = entry.seen;
+			peer.seen = entry;
 			peer.unseen = unseen;
 			peer.limit = Math.max(peer.limit, 2 * unseen);
 		} else {
 			log.peers.set(id[1], {
-				seen: entry.seen,
+				seen: entry,
 				unseen,
 				limit: Math.max(MIN_LIMIT, 2 * unseen),
 			});
@@ -1199,7 +1220,7 @@ function integrate(
 		// Nothing is live, so the union string is the document, apart from
 		// where deleted text was: the change applies to it as it stands,
 		// and the revert is folded at once.
-		const plain: Entry = {...entry, reverts: null, edit: known};
+		const plain = new Entry(id, parents, known.parts, entry.base);
 		lift(log.segments, plain, true);
 		log.segments = fold(log.segments, new Set([plain]));
 		change = known;
@@ -1226,7 +1247,7 @@ function integrate(
 		}
 	} else if (direct) {
 		lift(log.segments, entry, true);
-		change = entry.edit!;
+		change = new Edit(entry.edit!);
 		log.live.push(entry);
 	} else if (isStale(log, entry)) {
 		change = replay(log, position, entry);
@@ -1235,7 +1256,7 @@ function integrate(
 		log.live.push(entry);
 	}
 
-	entry.applied = change;
+	entry.applied = change.parts;
 	log.order.push(entry);
 	log.value = null;
 	for (let i = 1; i < change.parts.length; i += 3) {
@@ -1261,7 +1282,7 @@ function countUnseen(log: Log, seen: Seen): number {
 /** Whether the edit had not seen an edit which has been folded. */
 function isStale(log: Log, entry: Entry): boolean {
 	for (const [site, clock] of log.folded) {
-		if ((entry.seen.get(site) ?? 0) < clock) {
+		if ((entry.get(site) ?? 0) < clock) {
 			return true;
 		}
 	}
@@ -1367,7 +1388,7 @@ function checkpointBefore(log: Log, position: number): number {
 		for (let i = scanned - 1; i >= k; i--) {
 			const entry = log.entries[i];
 			for (const [site, entries] of log.sites) {
-				const other = entries[indexAfter(entries, entry.seen.get(site) ?? 0)];
+				const other = entries[indexAfter(entries, entry.get(site) ?? 0)];
 				if (
 					other &&
 					compareIds(other.id, entry.id) < 0 &&
@@ -1419,7 +1440,7 @@ function rebuild(
 	// edits after it are the last to have changed the document.
 	let text = readValue(log);
 	for (let i = 1, n = size - (added ? 1 : 0); i <= n; i++) {
-		text = unapply(log.order[log.order.length - i].applied, text);
+		text = unapply(new Edit(log.order[log.order.length - i].applied), text);
 	}
 
 	// For each site, the positions in the window of its edits which are
@@ -1442,7 +1463,7 @@ function rebuild(
 	for (const [site, {floors}] of queues) {
 		floors[size] = Infinity;
 		for (let i = size - 1; i >= 0; i--) {
-			floors[i] = Math.min(floors[i + 1], window[i].seen.get(site) ?? 0);
+			floors[i] = Math.min(floors[i + 1], window[i].get(site) ?? 0);
 		}
 	}
 
