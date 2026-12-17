@@ -13,12 +13,7 @@ test("keyAt/transform", () => {
 	const key3 = keyer.keyAt(6);
 	const key4 = keyer.keyAt(9);
 
-	const keys1 = new Map([
-		[0, key1],
-		[3, key2],
-		[6, key3],
-		[9, key4],
-	]);
+	const keys1 = new Map([[0, key1], [3, key2], [6, key3], [9, key4]]);
 
 	Assert.equal(keyer.keys, keys1);
 	// "01\n34\n 67\n90"
@@ -32,12 +27,7 @@ test("keyAt/transform", () => {
 		.build();
 
 	keyer.transform(edit);
-	const keys2 = new Map([
-		[0, key1],
-		[3, key2],
-		[7, key3],
-		[10, key4],
-	]);
+	const keys2 = new Map([[0, key1], [3, key2], [7, key3], [10, key4]]);
 
 	Assert.equal(keyer.keys, keys2);
 	const key5 = keyer.keyAt(6);
@@ -52,11 +42,7 @@ test("keyAt/transform", () => {
 		.build();
 
 	keyer.transform(edit1);
-	const keys3 = new Map([
-		[0, key1],
-		[3, key2],
-		[8, key4],
-	]);
+	const keys3 = new Map([[0, key1], [3, key2], [8, key4]]);
 	Assert.equal(keyer.keys, keys3);
 });
 

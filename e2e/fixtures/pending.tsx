@@ -1,13 +1,17 @@
 import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
-import {Editable, EditableState} from "../../packages/crankeditable/src/crank-editable.ts";
+
+import {
+	Editable,
+	EditableState,
+} from "../../packages/crankeditable/src/crank-editable.ts";
 
 const COMPLETION = "Ada Lovelace <ada@example.com>, ";
 const state = new EditableState({value: "Ad\n"});
 (window as any).state = state;
 
-function* App(this: Context) {
+function *App(this: Context) {
 	for ({} of this) {
 		yield (
 			<Editable state={state} onstatechange={() => this.refresh()}>
@@ -19,8 +23,9 @@ function* App(this: Context) {
 						ev.preventDefault();
 						const line = state.value.split("\n")[0];
 						if (COMPLETION.startsWith(line.trim())) {
-							state.setValue(COMPLETION + "\n");
-							this.refresh();
+							this.refresh(() => {
+								state.setValue(COMPLETION + "\n");
+							});
 						}
 					}}
 				>

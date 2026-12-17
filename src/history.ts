@@ -22,8 +22,8 @@ function isComplex(edit: Edit): boolean {
 
 export class EditHistory {
 	current: Edit | undefined;
-	undoStack: Array<Edit>;
-	redoStack: Array<Edit>;
+	undoStack: Edit[];
+	redoStack: Edit[];
 
 	constructor() {
 		this.current = undefined;

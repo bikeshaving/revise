@@ -1,6 +1,13 @@
 import {createElement} from "@b9g/crank/crank.js";
-import type {Context, Children} from "@b9g/crank/crank.js";
-import {ContentAreaElement, ContentEvent} from "@b9g/revise/contentarea.js";
+import type {
+	Children,
+	Context,
+	Element as CrankElement,
+} from "@b9g/crank/crank.js";
+import {
+	ContentAreaElement,
+	type ContentEvent,
+} from "@b9g/revise/contentarea.js";
 import type {SelectionRange} from "@b9g/revise/contentarea.js";
 import {EditableState} from "@b9g/revise/state.js";
 
@@ -15,10 +22,10 @@ export interface EditableProps {
 /** @deprecated Use `Editable` instead. */
 export type CrankEditableProps = EditableProps;
 
-export function* Editable(
-	this: Context<EditableProps>,
-	{state, children}: EditableProps,
-) {
+export function *Editable(this: Context<EditableProps>, {
+	state,
+	children,
+}: EditableProps): Generator<CrankElement> {
 	// Ensure the custom element is registered
 	if (!customElements.get("content-area")) {
 		customElements.define("content-area", ContentAreaElement);
@@ -159,10 +166,9 @@ export function* Editable(
 				// Scroll cursor into view
 				const sel = document.getSelection();
 				if (sel && sel.focusNode) {
-					const focusEl =
-						sel.focusNode.nodeType === Node.ELEMENT_NODE
-							? (sel.focusNode as Element)
-							: sel.focusNode.parentElement;
+					const focusEl = sel.focusNode.nodeType === Node.ELEMENT_NODE
+						? (sel.focusNode as Element)
+						: sel.focusNode.parentElement;
 					if (focusEl) {
 						focusEl.scrollIntoView({block: "nearest", inline: "nearest"});
 					}

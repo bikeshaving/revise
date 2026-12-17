@@ -1,16 +1,14 @@
+import {readFileSync} from "fs";
+
 import esbuild, {type Plugin} from "esbuild";
 import {compile} from "svelte/compiler";
-import {readFileSync} from "fs";
 
 const sveltePlugin: Plugin = {
 	name: "svelte",
 	setup(build) {
 		build.onLoad({filter: /\.svelte$/}, (args) => {
 			const source = readFileSync(args.path, "utf-8");
-			const result = compile(source, {
-				filename: args.path,
-				generate: "client",
-			});
+			const result = compile(source, {filename: args.path, generate: "client"});
 			return {contents: result.js.code, loader: "js"};
 		});
 	},
@@ -39,13 +37,14 @@ async function bundleSize(
 	return {minified: code.byteLength, gzipped: gzipped.byteLength};
 }
 
-const components: Record<string, {entry: string; conditions?: string[]; plugins?: Plugin[]}> = {
+const components: Record<
+	string,
+	{entry: string; conditions?: string[]; plugins?: Plugin[]}
+> = {
 	Crank: {
 		entry: "export * from '@b9g/crank/crank.js'; export * from '@b9g/crank/dom.js';",
 	},
-	React: {
-		entry: "export * from 'react'; export * from 'react-dom/client';",
-	},
+	React: {entry: "export * from 'react'; export * from 'react-dom/client';"},
 	Svelte: {
 		entry: "export * from 'svelte';",
 		conditions: ["svelte"],
@@ -106,11 +105,7 @@ const frameworks = [
 			"export * from '@lexical/react/LexicalOnChangePlugin';",
 		].join("\n"),
 	},
-	{
-		name: "CodeMirror 6",
-		component: null,
-		entry: "export * from 'codemirror';",
-	},
+	{name: "CodeMirror 6", component: null, entry: "export * from 'codemirror';"},
 	{
 		name: "Svedit",
 		component: "Svelte",
@@ -126,11 +121,7 @@ const frameworks = [
 			"export * from '@tiptap/starter-kit';",
 		].join("\n"),
 	},
-	{
-		name: "Quill",
-		component: null,
-		entry: "export * from 'quill';",
-	},
+	{name: "Quill", component: null, entry: "export * from 'quill';"},
 ];
 
 function formatKB(bytes: number): string {
@@ -164,20 +155,20 @@ for (const fw of frameworks) {
 
 results.sort((a, b) => a.gzipped - b.gzipped);
 
-console.log("");
-console.log(
+console.info("");
+console.info(
 	"Framework".padEnd(16) +
 		"Component".padEnd(20) +
 		"Minified".padStart(12) +
 		"Gzipped".padStart(12),
 );
-console.log("-".repeat(60));
+console.info("-".repeat(60));
 for (const r of results) {
-	console.log(
+	console.info(
 		r.name.padEnd(16) +
 			r.component.padEnd(20) +
 			formatKB(r.minified).padStart(12) +
 			formatKB(r.gzipped).padStart(12),
 	);
 }
-console.log("");
+console.info("");

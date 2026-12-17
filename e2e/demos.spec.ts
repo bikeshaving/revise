@@ -1,6 +1,9 @@
-import {test, expect} from "@playwright/test";
+import {expect, test} from "@playwright/test";
 
-async function areaValue(page: any, selector = "content-area"): Promise<string> {
+async function areaValue(
+	page: any,
+	selector = "content-area",
+): Promise<string> {
 	return page.locator(selector).evaluate((el: any) => el.value);
 }
 
@@ -56,7 +59,9 @@ test.describe("Todo demo", () => {
 		const value = await areaValue(page);
 		expect(value.startsWith("- [x] Build content-area")).toBe(true);
 		expect(value).toContain("Build Edit data structure");
-		expect(value).not.toContain("- [x] Build content-area\n- [x] Build Edit data structure");
+		expect(value).not.toContain(
+			"- [x] Build content-area\n- [x] Build Edit data structure",
+		);
 	});
 
 	test("select all + delete clears content", async ({page}) => {
@@ -132,7 +137,9 @@ test.describe("Blockquote demo", () => {
 		expect(value).toBe("\n");
 	});
 
-	test("Backspace during IME composition does not merge lines", async ({page}) => {
+	test("Backspace during IME composition does not merge lines", async ({
+		page,
+	}) => {
 		const area = page.locator("content-area");
 		// Put the cursor just past the second blockquote's "> " prefix. This is the
 		// position whose Backspace handler merges the line into the previous one,
@@ -167,10 +174,13 @@ test.describe("Blockquote demo", () => {
 		expect(value).toContain("Whether");
 	});
 
-	test("Backspace at start of blockquote content removes prefix", async ({page}) => {
+	test("Backspace at start of blockquote content removes prefix", async ({
+		page,
+	}) => {
 		const area = page.locator("content-area");
 		await area.evaluate((el: any) => {
-			const pos = "> To be, or not to be, that is the question\u2014\n> ".length;
+			const pos =
+				"> To be, or not to be, that is the question\u2014\n> ".length;
 			el.setSelectionRange(pos, pos);
 		});
 		await page.keyboard.press("Backspace");
@@ -187,18 +197,24 @@ test.describe("Parent re-render", () => {
 		await page.locator("content-area").waitFor();
 	});
 
-	test("keeps the caret when the parent re-renders without an edit", async ({page}) => {
+	test("keeps the caret when the parent re-renders without an edit", async ({
+		page,
+	}) => {
 		await page.locator("content-area [contenteditable]").click();
 		await page.keyboard.type("abcd");
 		await page.evaluate(() => (window as any).rerender());
 		await page.waitForTimeout(50);
-		const sel = await page.locator("content-area").evaluate((el: any) => el.getSelectionRange());
+		const sel = await page
+			.locator("content-area")
+			.evaluate((el: any) => el.getSelectionRange());
 		expect([sel.start, sel.end]).toEqual([4, 4]);
 		await page.keyboard.type("e");
 		expect(await areaValue(page)).toBe("abcde\n");
 	});
 
-	test("does not take focus when the parent re-renders while unfocused", async ({page}) => {
+	test("does not take focus when the parent re-renders while unfocused", async (
+		{page},
+	) => {
 		await page.locator("content-area [contenteditable]").click();
 		await page.keyboard.type("abcd");
 		await page.locator("#other").focus();

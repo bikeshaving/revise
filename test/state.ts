@@ -5,7 +5,7 @@ import {Edit} from "../src/edit.js";
 import {EditableState, selectionRangeFromEdit} from "../src/state.js";
 
 /****************************************/
-/*** selectionRangeFromEdit tests     ***/
+/** * selectionRangeFromEdit tests     ***/
 /****************************************/
 const selTest = suite("selectionRangeFromEdit");
 
@@ -73,7 +73,7 @@ selTest("edge: delete everything", () => {
 selTest.run();
 
 /****************************************/
-/*** EditableState tests              ***/
+/** * EditableState tests              ***/
 /****************************************/
 const stateTest = suite("EditableState");
 

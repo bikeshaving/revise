@@ -1,9 +1,7 @@
 /// <reference lib="dom" />
 import {Edit} from "./edit.js";
 
-/***************************************************/
-/*** ContentAreaElement private property symbols ***/
-/***************************************************/
+// ContentAreaElement private property symbols
 const _cache = Symbol.for("ContentArea._cache");
 const _observer = Symbol.for("ContentArea._observer");
 const _onselectionchange = Symbol.for("ContentArea._onselectionchange");
@@ -13,9 +11,8 @@ const _staleValue = Symbol.for("ContentArea._staleValue");
 const _staleSelectionRange = Symbol.for("ContentArea._slateSelectionRange");
 const _compositionBuffer = Symbol.for("ContentArea._compositionBuffer");
 const _compositionStartValue = Symbol.for("ContentArea._compositionStartValue");
-const _compositionSelectionRange = Symbol.for(
-	"ContentArea._compositionSelectionRange",
-);
+const _compositionSelectionRange =
+	Symbol.for("ContentArea._compositionSelectionRange");
 
 export class ContentAreaElement extends HTMLElement {
 	declare [_cache]: NodeInfoCache;
@@ -25,7 +22,7 @@ export class ContentAreaElement extends HTMLElement {
 	declare [_selectionRange]: SelectionRange;
 	declare [_staleValue]: string | undefined;
 	declare [_staleSelectionRange]: SelectionRange | undefined;
-	declare [_compositionBuffer]: Array<MutationRecord> | undefined;
+	declare [_compositionBuffer]: MutationRecord[] | undefined;
 	declare [_compositionStartValue]: string | undefined;
 	declare [_compositionSelectionRange]: SelectionRange | undefined;
 	constructor() {
@@ -59,10 +56,49 @@ export class ContentAreaElement extends HTMLElement {
 		this[_compositionSelectionRange] = undefined;
 	}
 
-	/******************************/
-	/*** Custom Element methods ***/
-	/******************************/
-	connectedCallback() {
+	get value(): string {
+		validate(this);
+		return this[_staleValue] == null ? this[_value] : this[_staleValue];
+	}
+
+	get selectionStart(): number {
+		validate(this);
+		const range = this[_staleSelectionRange] || this[_selectionRange];
+		return range.start;
+	}
+
+	set selectionStart(start: number) {
+		validate(this);
+		const {end, direction} = getSelectionRange(this);
+		setSelectionRange(this, {start, end, direction});
+	}
+
+	get selectionEnd(): number {
+		validate(this);
+		const range = this[_staleSelectionRange] || this[_selectionRange];
+		return range.end;
+	}
+
+	set selectionEnd(end: number) {
+		validate(this);
+		const {start, direction} = getSelectionRange(this);
+		setSelectionRange(this, {start, end, direction});
+	}
+
+	get selectionDirection(): SelectionDirection {
+		validate(this);
+		const range = this[_staleSelectionRange] || this[_selectionRange];
+		return range.direction;
+	}
+
+	set selectionDirection(direction: SelectionDirection) {
+		validate(this);
+		const {start, end} = getSelectionRange(this);
+		setSelectionRange(this, {start, end, direction});
+	}
+
+	// Custom Element methods
+	connectedCallback(): void {
 		this[_observer].observe(this, {
 			subtree: true,
 			childList: true,
@@ -143,7 +179,7 @@ export class ContentAreaElement extends HTMLElement {
 		});
 	}
 
-	disconnectedCallback() {
+	disconnectedCallback(): void {
 		this[_cache].clear();
 		this[_value] = "";
 		this[_observer].disconnect();
@@ -156,47 +192,6 @@ export class ContentAreaElement extends HTMLElement {
 				true,
 			);
 		}
-	}
-
-	get value(): string {
-		validate(this);
-		return this[_staleValue] == null ? this[_value] : this[_staleValue];
-	}
-
-	get selectionStart(): number {
-		validate(this);
-		const range = this[_staleSelectionRange] || this[_selectionRange];
-		return range.start;
-	}
-
-	set selectionStart(start: number) {
-		validate(this);
-		const {end, direction} = getSelectionRange(this);
-		setSelectionRange(this, {start, end, direction});
-	}
-
-	get selectionEnd(): number {
-		validate(this);
-		const range = this[_staleSelectionRange] || this[_selectionRange];
-		return range.end;
-	}
-
-	set selectionEnd(end: number) {
-		validate(this);
-		const {start, direction} = getSelectionRange(this);
-		setSelectionRange(this, {start, end, direction});
-	}
-
-	get selectionDirection(): SelectionDirection {
-		validate(this);
-		const range = this[_staleSelectionRange] || this[_selectionRange];
-		return range.direction;
-	}
-
-	set selectionDirection(direction: SelectionDirection) {
-		validate(this);
-		const {start, end} = getSelectionRange(this);
-		setSelectionRange(this, {start, end, direction});
 	}
 
 	getSelectionRange(): SelectionRange {
@@ -232,19 +227,20 @@ export class ContentAreaElement extends HTMLElement {
 export interface ContentEventDetail {
 	edit: Edit;
 	source: string | symbol | null;
-	mutations: Array<MutationRecord>;
+	mutations: MutationRecord[];
 }
 
 export interface ContentEventInit extends CustomEventInit<ContentEventDetail> {}
 
 const PreventDefaultSource = Symbol.for("ContentArea.PreventDefaultSource");
+
 export class ContentEvent extends CustomEvent<ContentEventDetail> {
 	constructor(typeArg: string, eventInit: ContentEventInit) {
 		// Maybe we should do some runtime eventInit validation.
 		super(typeArg, {bubbles: true, ...eventInit});
 	}
 
-	preventDefault() {
+	preventDefault(): void {
 		if (this.defaultPrevented) {
 			return;
 		}
@@ -298,15 +294,19 @@ export class ContentEvent extends CustomEvent<ContentEventDetail> {
 	}
 }
 
-/*** NodeInfo.flags ***/
+/** * NodeInfo.flags ***/
 /** Whether the node is old. */
 const IS_OLD = 1 << 0;
+
 /** Whether the node’s info is still up-to-date. */
 const IS_VALID = 1 << 1;
+
 /** Whether the node has a styling of type display: block or similar. */
 const IS_BLOCKLIKE = 1 << 2;
+
 /** Whether the node is responsible for the newline before it. */
 const PREPENDS_NEWLINE = 1 << 3;
+
 /** Whether the node is responsible for the newline after it. */
 const APPENDS_NEWLINE = 1 << 4;
 
@@ -314,13 +314,17 @@ const APPENDS_NEWLINE = 1 << 4;
 class NodeInfo {
 	/** A bitmask (see flags above) */
 	declare f: number;
-	/** The start of this node’s contents relative to the start of the parent.
-	 * Includes PREPENDS_NEWLINE and data-contentbefore in the offset. */
+
+	// The start of this node’s contents relative to the start of the parent.
+	// Includes PREPENDS_NEWLINE and data-contentbefore in the offset.
 	declare offset: number;
+
 	/** The string length of this node’s contents. */
 	declare length: number;
+
 	/** The string length of the data-contentbefore virtual text. */
 	declare beforeLength: number;
+
 	/** The string length of the data-contentafter virtual text. */
 	declare afterLength: number;
 
@@ -347,7 +351,7 @@ type NodeInfoCache = Map<Node, NodeInfo>;
  */
 function validate(
 	_this: ContentAreaElement,
-	records: Array<MutationRecord> = _this[_observer].takeRecords(),
+	records: MutationRecord[] = _this[_observer].takeRecords(),
 	source: string | symbol | null = null,
 ): boolean {
 	if (typeof _this !== "object" || _this[_cache] == null) {
@@ -380,7 +384,7 @@ function validate(
 
 function invalidate(
 	_this: ContentAreaElement,
-	records: Array<MutationRecord>,
+	records: MutationRecord[],
 ): boolean {
 	const cache = _this[_cache];
 	if (!cache.get(_this)) {
@@ -446,9 +450,7 @@ function clear(parent: Node, cache: NodeInfoCache): void {
 	);
 
 	for (
-		let node: Node | null = parent;
-		node !== null;
-		node = walker.nextNode()
+		let node: Node | null = parent; node !== null; node = walker.nextNode()
 	) {
 		cache.delete(node);
 	}
@@ -479,12 +481,16 @@ function diff(
 	for (
 		let node: Node = _this,
 			descending = true,
+
 			/** the current offset relative to the parent */
 			offset = 0,
+
 			/** the index into the old string */
 			oldIndex = 0,
+
 			/** the index into the old string of the parent */
 			oldIndexRelative = 0,
+
 			/** Whether or not the value being built currently ends with a newline */
 			hasNewline = false;
 		;
@@ -563,7 +569,9 @@ function diff(
 				if (nodeInfo.f & IS_OLD) {
 					oldIndex += nodeInfo.length;
 				}
-			} else if (node !== _this && (node as Element).hasAttribute("data-content")) {
+			} else if (
+				node !== _this && (node as Element).hasAttribute("data-content")
+			) {
 				const text = (node as Element).getAttribute("data-content") || "";
 				if (text.length) {
 					value += text;
@@ -577,7 +585,9 @@ function diff(
 					oldIndex += nodeInfo.length;
 				}
 			} else {
-				const beforeText = node !== _this ? (node as Element).getAttribute?.("data-contentbefore") || "" : "";
+				const beforeText = node !== _this
+					? (node as Element).getAttribute?.("data-contentbefore") || ""
+					: "";
 				descending = !!walker.firstChild();
 				if (descending) {
 					stack.push({nodeInfo, oldIndexRelative});
@@ -623,7 +633,8 @@ function diff(
 					node.nodeName !== "BR" &&
 					!(node as Element).hasAttribute("data-content")
 				) {
-					const afterText = (node as Element).getAttribute("data-contentafter") || "";
+					const afterText =
+						(node as Element).getAttribute("data-contentafter") || "";
 					if (afterText.length) {
 						value += afterText;
 						offset += afterText.length;
@@ -705,8 +716,7 @@ const BLOCKLIKE_DISPLAYS = new Set([
 
 function isBlocklikeElement(node: Node): node is Element {
 	return (
-		node.nodeType === Node.ELEMENT_NODE &&
-		BLOCKLIKE_DISPLAYS.has(
+		node.nodeType === Node.ELEMENT_NODE && BLOCKLIKE_DISPLAYS.has(
 			// handle two-value display syntax like `display: block flex`
 			getComputedStyle(node as Element).display.split(" ")[0],
 		)
@@ -714,7 +724,7 @@ function isBlocklikeElement(node: Node): node is Element {
 }
 
 /***********************/
-/*** Selection Logic ***/
+/** * Selection Logic ***/
 /***********************/
 /**
  * Finds the string index of a node and offset pair provided by a browser API
@@ -813,7 +823,7 @@ function findNodeOffset(
 		NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
 	);
 
-	for (let node: Node | null = _this; node !== null; ) {
+	for (let node: Node | null = _this; node !== null;) {
 		const nodeInfo = cache.get(node);
 		if (nodeInfo == null) {
 			return nodeOffsetFromChild(node, index > 0);
@@ -858,10 +868,9 @@ function findNodeOffset(
 
 			const firstChild = walker.firstChild();
 			if (firstChild === null) {
-				const offset =
-					node.nodeType === Node.TEXT_NODE
-						? index
-						: Math.min(index > 0 ? 1 : 0, getNodeLength(node));
+				const offset = node.nodeType === Node.TEXT_NODE
+					? index
+					: Math.min(index > 0 ? 1 : 0, getNodeLength(node));
 				return [node, offset];
 			} else {
 				node = firstChild;
@@ -873,7 +882,7 @@ function findNodeOffset(
 	return [node, getNodeLength(node)];
 }
 
-function getNodeLength(node: Node) {
+function getNodeLength(node: Node): number {
 	if (node.nodeType === Node.TEXT_NODE) {
 		return (node as Text).data.length;
 	}
@@ -881,10 +890,7 @@ function getNodeLength(node: Node) {
 	return node.childNodes.length;
 }
 
-function nodeOffsetFromChild(
-	node: Node,
-	after: boolean = false,
-): [Node | null, number] {
+function nodeOffsetFromChild(node: Node, after = false): [Node | null, number] {
 	const parentNode = node.parentNode;
 	if (parentNode === null) {
 		return [null, 0];
@@ -921,15 +927,17 @@ function getSelectionRange(_this: ContentAreaElement): SelectionRange {
 	return {
 		start: Math.min(focus, anchor),
 		end: Math.max(focus, anchor),
-		direction:
-			focus < anchor ? "backward" : focus > anchor ? "forward" : "none",
+		direction: focus < anchor
+			? "backward"
+			: focus > anchor ? "forward" : "none",
 	};
 }
 
-function setSelectionRange(
-	_this: ContentAreaElement,
-	{start, end, direction}: SelectionRange,
-): void {
+function setSelectionRange(_this: ContentAreaElement, {
+	start,
+	end,
+	direction,
+}: SelectionRange): void {
 	const selection = document.getSelection();
 	if (!selection) {
 		return;
@@ -942,8 +950,9 @@ function setSelectionRange(
 	}
 
 	// Focus is the side of the selection where the pointer is released.
-	const [focus, anchor] =
-		direction === "backward" ? [start, end] : [end, start];
+	const [focus, anchor] = direction === "backward"
+		? [start, end]
+		: [end, start];
 
 	if (focus === anchor) {
 		const [node, offset] = editableNodeOffsetAt(_this, focus);

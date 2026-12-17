@@ -1,8 +1,8 @@
-import * as fs from "fs";
-import * as path from "path";
+import * as FS from "fs";
+import * as Path from "path";
 
-import typescript2 from "rollup-plugin-typescript2";
 import MagicString from "magic-string";
+import typescript2 from "rollup-plugin-typescript2";
 
 /**
  * A hack to add triple-slash references to sibling d.ts files for deno.
@@ -12,7 +12,7 @@ function dts() {
 		name: "dts",
 		renderChunk(code, info) {
 			if (info.isEntry) {
-				const dts = path.join("./", info.fileName.replace(/js$/, "d.ts"));
+				const dts = Path.join("./", info.fileName.replace(/js$/, "d.ts"));
 				const ms = new MagicString(code);
 				ms.prepend(`/// <reference types="${dts}" />\n`);
 				code = ms.toString();
@@ -26,6 +26,7 @@ function dts() {
 }
 
 import pkg from "./package.json";
+
 function copyPackage() {
 	return {
 		name: "copy-stuff",
@@ -35,8 +36,8 @@ function copyPackage() {
 			delete pkg1.scripts;
 			delete pkg1.typesVersions;
 			rewriteExports(pkg1.exports);
-			fs.writeFileSync("./dist/package.json", JSON.stringify(pkg1, null, 2));
-			fs.copyFileSync("./README.md", "./dist/README.md");
+			FS.writeFileSync("./dist/package.json", JSON.stringify(pkg1, null, 2));
+			FS.copyFileSync("./README.md", "./dist/README.md");
 		},
 	};
 }
@@ -47,8 +48,8 @@ function rewriteExports(exports) {
 			rewriteExports(exports[key]);
 		} else {
 			exports[key] = exports[key].replace(
-				new RegExp(`^.${path.sep}dist${path.sep}`),
-				`.${path.sep}`,
+				new RegExp(`^.${Path.sep}dist${Path.sep}`),
+				`.${Path.sep}`,
 			);
 		}
 	}
@@ -62,12 +63,7 @@ const input = [
 	"src/state.ts",
 ];
 
-const ts = typescript2({
-	clean: true,
-	tsconfigOverride: {
-		exclude: ["test"],
-	},
-});
+const ts = typescript2({clean: true, tsconfigOverride: {exclude: ["test"]}});
 
 export default [
 	{

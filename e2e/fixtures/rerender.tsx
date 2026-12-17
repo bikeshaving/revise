@@ -5,11 +5,12 @@ import {Editable, EditableState} from "@b9g/crankeditable";
 
 const state = new EditableState({value: "\n"});
 
-function* App(this: Context) {
+function *App(this: Context) {
 	let tick = 0;
 	(window as any).rerender = () => {
-		tick++;
-		this.refresh();
+		this.refresh(() => {
+			tick++;
+		});
 	};
 	for ({} of this) {
 		const lines = state.value.split("\n");
