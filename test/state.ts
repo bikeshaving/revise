@@ -2,7 +2,12 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {Edit} from "../src/edit.js";
-import {EditableState, selectionRangeFromEdit} from "../src/state.js";
+import {
+	EditableState,
+	mapSelection,
+	selectionRangeFromEdit,
+} from "../src/state.js";
+import type {StateMessage} from "../src/state.js";
 
 /****************************************/
 /** * selectionRangeFromEdit tests     ***/
@@ -311,3 +316,607 @@ stateTest("reset defaults to empty string", () => {
 });
 
 stateTest.run();
+
+/** * EditableState with collaboration ***/
+
+const collabTest = suite("EditableState collaboration");
+
+/** Copies of a document which deliver messages when told to. */
+function network(
+	value: string,
+	sites: string[],
+): {states: EditableState[]; sync(index?: number): void} {
+	const queues = new Map<string, StateMessage[]>();
+	const states = sites.map((site) => {
+		queues.set(site, []);
+		return new EditableState({
+			value,
+			id: site,
+			send: (message) => {
+				for (const other of sites) {
+					if (other !== site) queues.get(other)!.push(message);
+				}
+			},
+		});
+	});
+	return {
+		states,
+
+		/** Delivers everything queued for one site, or for all of them. */
+		sync(index?: number) {
+			for (let i = 0; i < states.length; i++) {
+				if (index === undefined || index === i) {
+					for (const message of queues.get(sites[i])!.splice(0)) {
+						states[i].receive(message);
+					}
+				}
+			}
+		},
+	};
+}
+
+collabTest("a state without an id generates one", () => {
+	const a = new EditableState({value: "a"});
+	const b = new EditableState({value: "a"});
+	Assert.type(a.id, "string");
+	Assert.ok(a.id.length > 0);
+	Assert.is.not(a.id, b.id);
+});
+
+collabTest("trim keeps what undo and redo can take back", () => {
+	const state = new EditableState({value: "ab"});
+	state.applyEdit(new Edit([1, "", "X", 2]));
+	state.checkpoint();
+	state.applyEdit(new Edit([3, "", "Y", 3]));
+	Assert.is(state.trim(), 0);
+	Assert.ok(state.undo());
+	Assert.ok(state.undo());
+	Assert.is(state.value, "ab");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "aXb");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "aXbY");
+});
+
+collabTest("trim discards what undo can no longer reach", () => {
+	const state = new EditableState({value: "ab"});
+	state.applyEdit(new Edit([1, "", "X", 2]));
+	state.reset(state.value);
+	state.applyEdit(new Edit([3, "", "Y", 3]));
+	state.history.undoStack.length = 0;
+	state.history.current = undefined;
+	Assert.is(state.size, 1);
+	Assert.is(state.trim(), 1);
+	Assert.is(state.size, 0);
+	Assert.is(state.value, "aXbY");
+	state.applyEdit(new Edit([0, "", "!", 4]));
+	Assert.ok(state.undo());
+	Assert.is(state.value, "aXbY");
+});
+
+collabTest("undo takes back its edits after edits outside the history", () => {
+	const state = new EditableState({value: "abc"});
+	state.applyEdit(new Edit([3, "", "!", 3]));
+	state.applyEdit(new Edit([0, "a", "", 4]), {history: false});
+	Assert.is(state.value, "bc!");
+	Assert.ok(state.undo());
+	Assert.is(state.value, "bc");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "bc!");
+});
+
+collabTest("local edits are sent and remote edits are applied", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	b.applyEdit(new Edit([0, "h", "H", 5]));
+	sync();
+	Assert.is(a.value, "Hello world");
+	Assert.is(b.value, "Hello world");
+	Assert.is(b.source, "remote");
+});
+
+collabTest("a remote edit moves the selection instead of replacing it", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	sync();
+	Assert.equal(a.selection, {start: 5, end: 11, direction: "none"});
+	b.applyEdit(new Edit([0, "", ">> ", 11]));
+	sync();
+	Assert.is(a.value, ">> hello world");
+	Assert.equal(a.selection, {start: 8, end: 14, direction: "none"});
+});
+
+collabTest("remote text typed at a caret goes after it", () => {
+	const {states, sync} = network("ab", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([1, "", "x", 2]));
+	Assert.equal(a.selection, {start: 1, end: 2, direction: "none"});
+	sync();
+	// Collapse the caret after the "x", then b types right there.
+	a.applyEdit(new Edit([2, "", "", 3]));
+	b.applyEdit(new Edit([2, "", "y", 3]));
+	sync();
+	Assert.is(a.value, "axyb");
+	Assert.equal(
+		mapSelection({start: 2, end: 2, direction: "none"}, new Edit([
+			2,
+			"",
+			"y",
+			3,
+		])),
+		{start: 2, end: 2, direction: "none"},
+	);
+});
+
+collabTest(
+	"mapSelection keeps remote text at either end outside a range",
+	() => {
+		const range = {start: 1, end: 3, direction: "forward" as const};
+		Assert.equal(mapSelection(range, new Edit([1, "", "X", 4])), {
+			start: 2,
+			end: 4,
+			direction: "forward",
+		});
+		Assert.equal(mapSelection(range, new Edit([3, "", "X", 4])), {
+			start: 1,
+			end: 3,
+			direction: "forward",
+		});
+		Assert.equal(mapSelection(range, new Edit([2, "", "X", 4])), {
+			start: 1,
+			end: 4,
+			direction: "forward",
+		});
+		Assert.equal(mapSelection(range, new Edit([0, "abcd", "", 4])), {
+			start: 0,
+			end: 0,
+			direction: "forward",
+		});
+		Assert.equal(mapSelection(range, new Edit([2, "cd", "", 4])), {
+			start: 1,
+			end: 2,
+			direction: "forward",
+		});
+	},
+);
+
+collabTest("undo after a remote edit takes back only the local edit", () => {
+	const {states, sync} = network("hello", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	sync();
+	b.applyEdit(new Edit([0, "", ">> ", 11]));
+	sync();
+	Assert.ok(a.undo());
+	Assert.is(a.value, ">> hello");
+	Assert.equal(a.selection, {start: 8, end: 8, direction: "none"});
+	sync();
+	Assert.is(b.value, ">> hello");
+	Assert.ok(a.redo());
+	sync();
+	Assert.is(a.value, ">> hello world");
+	Assert.is(b.value, ">> hello world");
+	Assert.ok(a.undo());
+	sync();
+	Assert.is(b.value, ">> hello");
+});
+
+collabTest("undo takes back a group of typing as one step", () => {
+	const {states, sync} = network("", ["a", "b"]);
+	const [a, b] = states;
+	for (const c of "abc") {
+		a.applyEdit(new Edit([a.value.length, "", c, a.value.length]));
+	}
+	sync();
+	b.applyEdit(new Edit([3, "", "!", 3]));
+	sync();
+	Assert.is(a.value, "abc!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "!");
+	Assert.not.ok(a.undo());
+});
+
+collabTest("a remote edit ends the current group of typing", () => {
+	const {states, sync} = network("", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([0, "", "a", 0]));
+	b.applyEdit(new Edit([0, "", "B", 0]));
+	sync();
+	a.applyEdit(new Edit([a.value.indexOf("a") + 1, "", "b", 2]));
+	Assert.is(a.value, "Bab");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "Ba");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "B");
+});
+
+collabTest(
+	"undo skips an edit which someone else has already taken back",
+	() => {
+		const {states, sync} = network("abc", ["a", "b"]);
+		const [a, b] = states;
+		a.applyEdit(new Edit([0, "", "X", 3]));
+		a.checkpoint();
+		a.applyEdit(new Edit([4, "", "Y", 4]));
+		sync();
+		b.applyEdit(new Edit([4, "Y", "", 5]));
+		sync();
+		Assert.is(a.value, "Xabc");
+		Assert.ok(a.undo());
+		Assert.is(a.value, "abc");
+	},
+);
+
+collabTest("copies which undo and redo at random converge", () => {
+	let seed = 11;
+	const rnd =
+		() => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) /
+		0x7fffffff;
+	const ri = (n: number) => Math.floor(rnd() * n);
+	for (let run = 0; run < 150; run++) {
+		const {states, sync} = network("abc", ["a", "b", "c"]);
+		for (let step = 0; step < 30; step++) {
+			const state = states[ri(states.length)];
+			const k = ri(6);
+			if (k < 2) {
+				const at = ri(state.value.length + 1);
+				const builder = Edit.builder(state.value).retain(at);
+				const edit = ri(2) && at < state.value.length
+					? builder.delete(1).build()
+					: builder.insert("xyz"[ri(3)]).build();
+				state.applyEdit(edit);
+				if (ri(3) === 0) state.checkpoint();
+			} else if (k === 2) {
+				state.undo();
+			} else if (k === 3) {
+				state.redo();
+			} else {
+				sync(ri(states.length));
+			}
+		}
+		sync();
+		const values = states.map((state) => state.value);
+		Assert.ok(
+			values.every((value) => value === values[0]),
+			`run ${run}: ${JSON.stringify(values)}`,
+		);
+		for (const state of states) {
+			Assert.is(
+				new EditableState({snapshot: state.snapshot()}).value,
+				state.value,
+			);
+		}
+	}
+});
+
+collabTest("canUndo is false when others have taken back everything", () => {
+	const {states, sync} = network("ab", ["a", "b"]);
+	const [a, b] = states;
+	a.applyEdit(new Edit([1, "", "XY", 2]));
+	sync();
+	Assert.ok(a.canUndo());
+	b.applyEdit(new Edit([1, "XY", "", 4]));
+	sync();
+	Assert.is(a.value, "ab");
+	Assert.not.ok(a.canUndo());
+	Assert.not.ok(a.undo());
+	Assert.not.ok(a.canRedo());
+	a.applyEdit(new Edit([2, "", "!", 2]));
+	Assert.ok(a.canUndo());
+	Assert.ok(a.undo());
+	Assert.is(a.value, "ab");
+	Assert.ok(a.canRedo());
+});
+
+collabTest("a copy can join from another's snapshot", () => {
+	const sent: StateMessage[] = [];
+	const send = (message: StateMessage) => sent.push(message);
+	const a = new EditableState({value: "hello", id: "a", send});
+	a.applyEdit(new Edit([5, "", " world", 5]));
+	const snapshot = JSON.parse(JSON.stringify(a.snapshot()));
+	const c = new EditableState({id: "c", snapshot, send});
+	Assert.is(c.value, "hello world");
+	a.applyEdit(new Edit([11, "", "!", 11]));
+	c.applyEdit(new Edit([0, "h", "H", 11]));
+	for (const message of sent) {
+		a.receive(message);
+		c.receive(message);
+	}
+	Assert.is(a.value, "Hello world!");
+	Assert.is(c.value, "Hello world!");
+	Assert.is(new EditableState({snapshot}).value, "hello world");
+});
+
+collabTest("undo after a later group deleted some of its text", () => {
+	const state = new EditableState({value: ""});
+	state.applyEdit(new Edit([0, "", "ab", 0]));
+	state.checkpoint();
+	state.applyEdit(new Edit([1, "b", "", 2]));
+	Assert.ok(state.undo());
+	Assert.is(state.value, "ab");
+	Assert.ok(state.undo());
+	Assert.is(state.value, "");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "ab");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "a");
+	Assert.ok(state.undo());
+	Assert.ok(state.undo());
+	Assert.is(state.value, "");
+});
+
+/** Two connected copies, delivering each message at once. */
+function pair(value: string): [EditableState, EditableState] {
+	const states: EditableState[] = [];
+	for (const id of ["a", "b"]) {
+		states.push(
+			new EditableState({
+				value,
+				id,
+				send: (message) => states[id === "a" ? 1 : 0].receive(message),
+			}),
+		);
+	}
+
+	return [states[0], states[1]];
+}
+
+function type(
+	state: EditableState,
+	at: number,
+	del: number,
+	ins: string,
+): void {
+	const value = state.value;
+	state.checkpoint();
+	state.applyEdit(
+		Edit.builder(value)
+			.retain(at)
+			.delete(del)
+			.insert(ins)
+			.retain(value.length - at - del)
+			.build(),
+	);
+}
+
+collabTest("undo after a remote edit takes back restored text too", () => {
+	const [a, b] = pair("Z");
+	type(a, 0, 0, "ab");
+	type(a, 1, 1, "");
+	type(b, 2, 0, "!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abZ!");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "Z!");
+	Assert.is(b.value, "Z!");
+});
+
+collabTest("undo after a remote edit restores text in its place", () => {
+	const [a, b] = pair("abcdef");
+	type(a, 4, 0, "xy");
+	type(a, 6, 1, "x");
+	type(a, 5, 3, "x");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abcdxyxf");
+	type(b, 8, 0, ".");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "abcdxyef.");
+	Assert.is(b.value, "abcdxyef.");
+});
+
+collabTest("redo after a remote edit takes back restored text again", () => {
+	const [a, b] = pair("Z");
+	type(a, 0, 0, "ab");
+	type(a, 1, 1, "");
+	a.undo();
+	a.undo();
+	type(b, 1, 0, "!");
+	Assert.ok(a.redo());
+	Assert.is(a.value, "abZ!");
+	Assert.ok(a.redo());
+	Assert.is(a.value, "aZ!");
+	Assert.is(b.value, "aZ!");
+});
+
+collabTest("redo leaves a group which undo passed over where it was", () => {
+	const [a, b] = pair("");
+	type(a, 0, 0, "x");
+	type(a, 1, 0, "y");
+	// Bob deletes Alice's "y", so her undo passes over it to her "x".
+	type(b, 1, 1, "");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "");
+	// Bob takes his deletion back, so "y" is there again.
+	Assert.ok(b.undo());
+	Assert.is(a.value, "y");
+	Assert.ok(a.canRedo());
+	Assert.ok(a.redo());
+	Assert.is(a.value, "xy");
+	// Nothing is left to redo, and redo does not take "y" back.
+	Assert.not.ok(a.canRedo());
+	Assert.not.ok(a.redo());
+	Assert.is(a.value, "xy");
+	// The "y" group is back in its place, for undo to take back.
+	Assert.ok(a.undo());
+	Assert.is(a.value, "x");
+	Assert.is(b.value, "x");
+});
+
+/** A small deterministic PRNG, so that failures can be replayed. */
+function random(seed: number): () => number {
+	return () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+	};
+}
+
+function randomEdit(value: string, next: () => number): Edit {
+	const start = Math.floor(next() * (value.length + 1));
+	const end = Math.min(
+		value.length,
+		start + (next() < 0.5 ? 0 : Math.floor(next() * 4)),
+	);
+	const inserted = next() < 0.3 && end > start
+		? ""
+		: "xyz".slice(0, 1 + Math.floor(next() * 3));
+	return Edit.builder(value)
+		.retain(start)
+		.delete(end - start)
+		.insert(inserted)
+		.retain(value.length - end)
+		.build();
+}
+
+collabTest("alone, undo and redo step through the values like a stack", () => {
+	for (let run = 0; run < 300; run++) {
+		const next = random(run + 1);
+		const state = new EditableState({value: "abcdef"});
+		const undos: string[] = [];
+		const redos: string[] = [];
+		for (let step = 0; step < 40; step++) {
+			const roll = next();
+			const where = `run ${run}, step ${step}`;
+			if (roll < 0.55) {
+				const edit = randomEdit(state.value, next);
+				if (edit.normalize().operations().every((op) => op.type === "retain")) {
+					continue;
+				}
+
+				undos.push(state.value);
+				redos.length = 0;
+				state.checkpoint();
+				state.applyEdit(edit);
+			} else if (roll < 0.8) {
+				const value = state.value;
+				Assert.is(state.canUndo(), undos.length > 0, where);
+				Assert.is(state.undo(), undos.length > 0, where);
+				if (undos.length) {
+					redos.push(value);
+					Assert.is(state.value, undos.pop(), where);
+				}
+			} else {
+				const value = state.value;
+				Assert.is(state.canRedo(), redos.length > 0, where);
+				Assert.is(state.redo(), redos.length > 0, where);
+				if (redos.length) {
+					undos.push(value);
+					Assert.is(state.value, redos.pop(), where);
+				}
+			}
+		}
+	}
+});
+
+collabTest("a saved copy resumes with its history", () => {
+	for (let run = 0; run < 200; run++) {
+		const next = random(run + 7);
+		const original = new EditableState({value: "abcdef", id: "a"});
+		const step = (state: EditableState, roll: number, edit: Edit | null) => {
+			if (roll < 0.5 && edit) {
+				if (roll < 0.25) state.checkpoint();
+				state.applyEdit(edit);
+			} else if (roll < 0.75) {
+				state.undo();
+			} else {
+				state.redo();
+			}
+		};
+		const plan: Array<[number, number, number]> = [];
+		for (let i = 0; i < 60; i++) plan.push([next(), next(), next()]);
+		const editFor = (state: EditableState, a: number, b: number) => {
+			const edit = randomEdit(
+				state.value,
+				(() => {
+					const values = [a, b, a * b, (a + b) / 2, 1 - a, 1 - b];
+					let i = 0;
+					return () => values[i++ % values.length];
+				})(),
+			);
+			return edit.normalize().operations().every((op) => op.type === "retain")
+				? null
+				: edit;
+		};
+		for (let i = 0; i < 30; i++) {
+			const [roll, a, b] = plan[i];
+			step(original, roll, editFor(original, a, b));
+		}
+		const saved = JSON.parse(JSON.stringify(original.save()));
+		const resumed = new EditableState({saved});
+		Assert.is(resumed.id, "a");
+		Assert.is(resumed.value, original.value);
+		for (let i = 30; i < 60; i++) {
+			const [roll, a, b] = plan[i];
+			const where = `run ${run}, step ${i}`;
+			Assert.is(resumed.canUndo(), original.canUndo(), where);
+			Assert.is(resumed.canRedo(), original.canRedo(), where);
+			const edit = editFor(original, a, b);
+			step(original, roll, edit);
+			step(resumed, roll, edit);
+			Assert.is(resumed.value, original.value, where);
+		}
+	}
+});
+
+collabTest("a saved copy resumes among the others", () => {
+	const toA: StateMessage[] = [];
+	const toB: StateMessage[] = [];
+	const a = new EditableState({
+		value: "hello",
+		id: "a",
+		send: (m) => toB.push(m),
+	});
+	const b = new EditableState({
+		value: "hello",
+		id: "b",
+		send: (m) => toA.push(m),
+	});
+	const deliver = (state: EditableState, queue: StateMessage[]) => {
+		for (const message of queue.splice(0)) state.receive(message);
+	};
+	type(a, 5, 0, " world");
+	type(a, 0, 1, "H");
+	deliver(b, toB);
+	type(b, 11, 0, "!");
+	deliver(a, toA);
+	// a reloads: it resumes from its save and goes on as before.
+	const saved = JSON.parse(JSON.stringify(a.save()));
+	const resumed = new EditableState({saved, send: (m) => toB.push(m)});
+	Assert.is(resumed.value, "Hello world!");
+	Assert.ok(resumed.undo());
+	Assert.is(resumed.value, "hello world!");
+	Assert.ok(resumed.undo());
+	Assert.is(resumed.value, "hello!");
+	deliver(b, toB);
+	Assert.is(b.value, "hello!");
+	type(b, 0, 0, ">");
+	deliver(resumed, toA);
+	Assert.ok(resumed.redo());
+	Assert.is(resumed.value, ">hello world!");
+	deliver(b, toB);
+	Assert.is(b.value, ">hello world!");
+});
+
+collabTest(
+	"a message whose clock does not follow its parents is refused",
+	() => {
+		const state = new EditableState({value: "", id: "a"});
+		// A clock this high would leave every copy which took it no clocks to use.
+		Assert.throws(() =>
+			state.receive({
+				id: [Number.MAX_SAFE_INTEGER - 1, "b"],
+				parents: [],
+				edit: [0, "", "x", 0],
+			}));
+		Assert.is(state.value, "");
+		Assert.ok(
+			state.receive({id: [1, "b"], parents: [], edit: [0, "", "x", 0]}),
+		);
+		Assert.is(state.value, "x");
+	},
+);
+
+collabTest.run();

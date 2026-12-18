@@ -1,4 +1,15 @@
-import type {Edit} from "./edit.js";
+import {Edit} from "./edit.js";
+import type {EditId} from "./merge.js";
+
+/**
+ * An edit equal to `edit` whose strings share nothing with any other string.
+ * Composing builds each string out of slices of the last, and engines keep
+ * what a slice came from alive, so a group's edit would otherwise hold every
+ * intermediate string of its typing.
+ */
+function compact(edit: Edit): Edit {
+	return new Edit(JSON.parse(JSON.stringify(edit.parts)));
+}
 
 // TODO: Figure out if these make sense as Edit methods.
 function isNoop(edit: Edit): boolean {
@@ -20,10 +31,62 @@ function isComplex(edit: Edit): boolean {
 	return false;
 }
 
+/**
+ * One step of the history: the edits made for it, then the edits which
+ * undid and redid it, in turn.
+ */
+export interface HistoryGroup {
+	/** Every edit made for the step, in order, as ids in the log. */
+	ids: EditId[];
+
+	/** How many of the ids are the step's own edits, before any undo. */
+	edits: number;
+
+	/**
+	 * The change which last did, undid or redid the step: at first its own
+	 * edits composed, which also decides what joins it. Null if it is not
+	 * known, as for a step restored without it.
+	 */
+	edit: Edit | null;
+
+	/**
+	 * A count of the changes from outside the history, such as remote edits,
+	 * when the step last changed. While it holds, the document is as `edit`
+	 * left it, once the steps after this one are undone, so the inverse of
+	 * `edit` is exactly what undoing or redoing the step changes.
+	 */
+	mark: number;
+
+	/**
+	 * Whether undo or redo passed over the step, which had nothing left to
+	 * take back, such as text which someone else had since deleted. It is
+	 * where it was, so the next step the other way moves it back unchanged.
+	 */
+	skipped: boolean;
+}
+
+/**
+ * Takes a step back, or forward again, and returns the id and change of the
+ * revert which did it, with the count of changes from outside the history,
+ * or null if nothing was left of the step to take back.
+ */
+export type Revert = (group: HistoryGroup) => {
+	id: EditId;
+	edit: Edit;
+	mark: number;
+} | null;
+
+/**
+ * Which edits undo and redo take back, as groups of ids in the log of an
+ * EditableState. The log holds the edits themselves.
+ *
+ * Consecutive simple edits, such as typing, go in one group until a
+ * checkpoint.
+ */
 export class EditHistory {
-	current: Edit | undefined;
-	undoStack: Edit[];
-	redoStack: Edit[];
+	current: HistoryGroup | undefined;
+	undoStack: HistoryGroup[];
+	redoStack: HistoryGroup[];
 
 	constructor() {
 		this.current = undefined;
@@ -33,54 +96,108 @@ export class EditHistory {
 
 	checkpoint(): void {
 		if (this.current) {
+			if (this.current.edit !== null) {
+				this.current.edit = compact(this.current.edit);
+			}
+
 			this.undoStack.push(this.current);
 			this.current = undefined;
 		}
 	}
 
-	append(edit: Edit): void {
+	/**
+	 * Records a local edit with the id it was given in the log. `mark` counts
+	 * the changes from outside the history so far.
+	 */
+	append(edit: Edit, id: EditId, mark = 0): void {
 		if (isNoop(edit)) {
 			return;
 		} else if (this.redoStack.length) {
 			this.redoStack.length = 0;
 		}
 
-		if (this.current) {
-			const oldEdit = this.current;
-			if (!isComplex(oldEdit) && !isComplex(edit)) {
-				this.current = oldEdit.compose(edit);
-				return;
-			} else {
-				this.checkpoint();
-			}
+		const current = this.current;
+		if (
+			current &&
+			current.mark === mark &&
+			current.edit !== null &&
+			!isComplex(current.edit) &&
+			!isComplex(edit)
+		) {
+			current.ids.push(id);
+			current.edits++;
+			current.edit = current.edit.compose(edit);
+			return;
 		}
 
-		this.current = edit;
+		this.checkpoint();
+		this.current = {ids: [id], edits: 1, edit, mark, skipped: false};
 	}
 
 	canUndo(): boolean {
 		return !!(this.current || this.undoStack.length);
 	}
 
-	undo(): Edit | undefined {
-		this.checkpoint();
-		const edit = this.undoStack.pop();
-		if (edit) {
-			this.redoStack.push(edit);
-			return edit.invert();
-		}
-	}
-
 	canRedo(): boolean {
 		return !!this.redoStack.length;
 	}
 
-	redo(): Edit | undefined {
+	/**
+	 * Undoes the latest group which `revert` can take back: its own edits at
+	 * first, then whichever revert last undid or redid them. A group with
+	 * nothing left to take back is skipped.
+	 */
+	undo(revert: Revert): boolean {
 		this.checkpoint();
-		const edit = this.redoStack.pop();
-		if (edit) {
-			this.undoStack.push(edit);
-			return edit;
-		}
+		return step(this.undoStack, this.redoStack, revert);
 	}
+
+	/** Redoes the latest undone group, like undo(). */
+	redo(revert: Revert): boolean {
+		this.checkpoint();
+		return step(this.redoStack, this.undoStack, revert);
+	}
+
+	/** Every group which undo or redo could still revert. */
+	groups(): HistoryGroup[] {
+		return [
+			...(this.current ? [this.current] : []),
+			...this.undoStack,
+			...this.redoStack,
+		];
+	}
+}
+
+/** The edits to revert to take a group back or forward again. */
+export function revertible(group: HistoryGroup): EditId[] {
+	return group.ids.length === group.edits
+		? group.ids
+		: [group.ids[group.ids.length - 1]];
+}
+
+function step(
+	from: HistoryGroup[],
+	to: HistoryGroup[],
+	revert: Revert,
+): boolean {
+	for (let group = from.pop(); group; group = from.pop()) {
+		to.push(group);
+		if (group.skipped) {
+			// Passed over the other way, so it never moved: back it goes.
+			group.skipped = false;
+			continue;
+		}
+
+		const result = revert(group);
+		if (result) {
+			group.ids.push(result.id);
+			group.edit = compact(result.edit);
+			group.mark = result.mark;
+			return true;
+		}
+
+		group.skipped = true;
+	}
+
+	return false;
 }

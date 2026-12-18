@@ -101,6 +101,7 @@ export default async function Home({url}: {url: string}) {
 	const codeInitial = extractInitialValue(codeCode);
 	const blockquoteInitial = extractInitialValue(blockquoteCode);
 	const todoInitial = extractInitialValue(todoCode);
+	const collabInitial = "The quick brown fox\njumps over the lazy dog.\n";
 
 	return jsx`
 		<${Root} title="Revise" url=${url} description="A foundational library for building contenteditable-based web text editors.">
@@ -159,6 +160,21 @@ export default async function Home({url}: {url: string}) {
 					<div class="code-block-container code-block-live">
 						<${InlineCodeBlock} value=${plainCode} lang="tsx" editable=${true} previewId="demo-plain" />
 						<${SerializeScript} class="props" value=${{code: plainCode, lang: "tsx", editable: true, previewId: "demo-plain"}} name="inline-code-block-props" />
+					</div>
+				</section>
+
+				<section>
+					<h2 class=${sectionHeading}>Collaboration</h2>
+					<p class=${sectionDesc}>Three copies of one document, kept in sync over a simulated network. Messages arrive late, out of order, or all at once when a copy comes back online, and every copy ends up with the same text. Undo takes back only that copy's own edits.</p>
+					<div id="demo-collab" data-initial=${collabInitial}>
+						<div class="collab-panes">
+							${["Alice", "Bob", "Carol"].map((name) => jsx`
+								<div class="collab-pane">
+									<div class="collab-pane-header"><span class="collab-name">${name}</span></div>
+									<div class="editable collab-editable">${renderInitialLines(collabInitial)}</div>
+								</div>
+							`)}
+						</div>
 					</div>
 				</section>
 

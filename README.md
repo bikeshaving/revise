@@ -112,27 +112,29 @@ strings.
 - `transform(that): [Edit, Edit]` — Transform two concurrent edits so that each
   can be applied after the other. When both insert at the same position, the
   insertion from `this` goes first. Text inserted inside a range which the
-  other edit deletes is kept.
+  other edit deletes is kept. This is enough for two parties, such as a client
+  and a server which orders every edit; for anything else, use `EditableState`.
 - `normalize(): Edit` — Normalize the edit (remove no-ops).
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`
 - `Edit.diff(text1, text2, hint?): Edit` — Compute an edit from two strings.
-- `Edit.createBuilder(value): EditBuilder` — Create a builder for constructing edits operation-by-operation.
+- `Edit.builder(value): EditBuilder` — Create a builder for constructing edits operation-by-operation.
 
 **`EditBuilder`** — Fluent builder for constructing edits:
 `insert(value)`, `retain(length)`, `delete(length)`, `concat(edit)`, `build()`.
 
 ### `@b9g/revise/history.js`
 
-**`EditHistory`** — Undo/redo stack that automatically composes consecutive
-simple edits into groups.
+**`EditHistory`** — Which edits undo and redo take back, as groups of edit
+ids in an `EditableState`'s log. Consecutive simple edits, such as typing,
+go in one group until a checkpoint. `EditableState` drives it; you rarely
+need it directly.
 
-- `append(edit): void` — Record an edit. Consecutive simple edits are composed; complex edits (multiple operations) trigger a checkpoint.
-- `checkpoint(): void` — Break the current edit group.
-- `undo(): Edit | undefined` — Pop the undo stack and return the inverted edit.
-- `redo(): Edit | undefined` — Pop the redo stack and return the edit.
-- `canUndo(): boolean`
-- `canRedo(): boolean`
+- `append(edit, id, mark?): void` — Record a local edit with its id in the log. Consecutive simple edits join the current group; complex edits (multiple operations) start a new one.
+- `checkpoint(): void` — Close the current group.
+- `undo(revert): boolean` and `redo(revert): boolean` — Take the latest group back or forward with `revert(group)`, which applies the change and returns `{id, edit, mark}`, or `null` if nothing is left to take back, in which case the next group is tried.
+- `canUndo(): boolean`, `canRedo(): boolean` — Whether there are groups on the stacks.
+- `current`, `undoStack`, `redoStack` — The groups: `{ids, edits, edit, mark}`.
 
 ### `@b9g/revise/keyer.js`
 
@@ -161,3 +163,153 @@ together value, keyer, history, and selection.
 - `canRedo(): boolean`
 - `checkpoint(): void` — Break the current edit group.
 - `reset(value?): void` — Reset all state.
+
+#### Collaboration
+
+Every `EditableState` is a copy of its document which can be kept in sync
+with other copies by exchanging messages. Each local edit produces one small
+message, which is sent once. Messages may arrive in any order and more than
+once, and copies which have received the same messages hold the same text.
+How messages travel is up to you: a server which relays them holds a copy
+like any other, and so does each peer in a network without one.
+
+```js
+const state = new EditableState({
+  value: "hello",
+  id: "alice",
+  send: (message) => socket.send(JSON.stringify(message)),
+});
+
+socket.onmessage = (event) => state.receive(JSON.parse(event.data));
+```
+
+- `id: string` — A name for this copy which no other copy of the document
+  uses. Pass it as an option, ideally one handed out by a server; otherwise
+  one is generated. Every copy must start from the same `value`.
+- `receive(message): boolean` — Apply an edit from another copy. Returns
+  whether the value changed. The selection moves with the text around it
+  instead of jumping to the remote change.
+- `select(selection)` — Record where the selection is, so that remote edits
+  move it from there. `Editable` from `@b9g/crankeditable` does this for
+  you; call it yourself if you render the document another way.
+- `undo()` and `redo()` take back this copy's own edits where that text is
+  now, and leave everyone else's in place. Undo sends a revert, which every
+  copy applies: what the edits inserted is hidden, and what they deleted
+  comes back in its place, unless someone else deleted it too. Redo reverts
+  the revert. A group with nothing left to undo, such as text someone else
+  has since deleted, is skipped.
+- `reset(value)` starts a new document, so every copy must reset to the same
+  value.
+
+A `StateMessage` is `{id, parents, edit}`: the id of the edit, the ids of
+the latest edits its author had seen, and the parts of a plain `Edit`. A
+revert is `{id, parents, revert}`, with the ids of the edits it reverts. Both
+are safe to send as JSON. An id is `[clock, copy]`, and a message's clock is
+always one more than the highest of its parents', or 1 with none; `receive`
+throws for a message which breaks this. A message may also carry `time` and
+`author`, for a history of who did what when: copies pass them on without
+checking or keeping them.
+
+**Trimming and joining.** A state keeps a log of edits so that it can place
+edits which arrive late, and undo old ones. Once no message still to come
+can be concurrent with the start of the log, and no copy's undo can still
+reach it, that part can go:
+
+- `version: StateVersion` — For each copy, the highest clock of its edits
+  which this one has, such as `{alice: 12, bob: 9}`. Safe to send as JSON.
+- `trim(versions?): number` — Discards the start of the log which every
+  other copy is known to have, and which undo and redo can no longer take
+  back, and returns how many edits it discarded. `versions` maps each other
+  copy's id to a version it reported, which may be out of date. A copy which
+  has sent this one an edit needs no report; the latest edit received from it
+  says what it had seen. Every copy of the document must be accounted for one
+  way or the other, or nothing is discarded. A state which has never had
+  company can trim with no versions.
+- `snapshot(): StateSnapshot` — The document as `{base, trimmed, messages}`:
+  the text with exactly the trimmed edits, which is the same for every copy
+  trimmed to that version, and every other edit as the message which carried
+  it. It is plain data, which stores as rows: a base for each version trimmed
+  to, and a message for each edit. The `snapshot` option starts a new copy
+  from it, by taking the messages in turn. The others must account for the
+  new copy in `trim()` from then on.
+
+```js
+// Each copy shares its version now and then, for instance with messages.
+alice.trim({bob: bobVersion});
+// A new copy joins from anyone's snapshot.
+const carol = new EditableState({id: "carol", snapshot: alice.snapshot()});
+```
+
+**Saving and resuming.** `save(): SavedState` returns this copy with its undo
+history as plain data: `{id, snapshot, history}`, where each step of the
+history is a row, `{stack, ids, edits, skipped, edit?}`, which refers to
+messages by id. The `saved` option resumes the copy from it, history and
+all, so that undo and redo carry on after a reload. A save is one copy: it
+keeps the id, so only one copy may resume it, or two would share an id. To
+start another copy, use `snapshot()` instead.
+
+- `forget(id)` — Stops waiting for a copy which has left for good, so that
+  `trim()` can discard what it had not seen. That copy must send nothing
+  more; if it comes back, it should start again from a snapshot.
+
+A copy which leaves without being forgotten keeps the others from trimming
+what it had not seen, so a long-lived document needs to agree on who is
+still taking part, for instance with a server which forgets clients that
+stay away too long.
+
+**A server.** [`examples/server`](examples/server) is a WebSocket server for
+one document, with a client page: new clients join from a snapshot, clients
+which reconnect are sent what they missed and resend what they made
+offline, and the server trims its log and forgets clients which stay away
+too long. Edits travel, and are stored, in the binary format below. Run it
+with `npm run example:server` and open http://localhost:3000 in several
+windows.
+
+### `@b9g/revise/format.js`
+
+A compact binary format for messages. A stream is a version byte and then
+messages, each encoded against the ones before it: a keystroke which
+follows the same copy's last keystroke takes one byte and its text, so
+typing comes to two or three bytes a keystroke, where JSON takes about
+seventy. Text is WTF-8, so any string survives. Clocks are never written,
+since the parents determine them, and a message alone has exactly one
+encoding, which can be hashed or signed. Time and author are written only
+when they change. [docs/format.md](docs/format.md) specifies the format.
+
+Because each message depends on the ones before it, a stream must be read
+whole and in order, as over a WebSocket or from a file which is only
+appended to. Use one stream for each connection, in each direction, and
+start a new one with each connection. Messages which may arrive in any
+order should each be a stream of their own (about 30 bytes for a
+keystroke).
+
+```js
+import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
+
+const encoder = new MessageEncoder();
+const state = new EditableState({
+  id: "alice",
+  send: (message) => socket.send(encoder.encode(message)),
+});
+
+const decoder = new MessageDecoder();
+socket.binaryType = "arraybuffer";
+socket.onmessage = (event) => {
+  for (const message of decoder.decode(new Uint8Array(event.data))) {
+    state.receive(message);
+  }
+};
+```
+
+- `new MessageEncoder()` — `encode(messages): Uint8Array` takes a message
+  or several, and returns the bytes which follow those it returned before;
+  the first bytes start with the version. If a message cannot be encoded,
+  it throws and the stream is left as it was.
+- `new MessageDecoder()` — `decode(bytes): StateMessage[]` takes the stream
+  in pieces of any size, and returns the messages each piece completes.
+  `buffered` is how many bytes it holds of a message still to finish. It
+  throws a `FormatError` for bytes which are not a valid stream, after which
+  it cannot go on.
+- `encodeMessages(messages)` and `decodeMessages(bytes)` — A whole stream at
+  once.
+

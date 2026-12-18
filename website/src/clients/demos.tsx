@@ -2,6 +2,7 @@ import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
+import {CollabDemo} from "./collab-demo.js";
 
 function* EditableTitle(
 	this: Context<typeof EditableTitle>,
@@ -96,5 +97,14 @@ if (taglineEl) {
 	renderer.render(
 		<EditableTagline initial={taglineEl.dataset.initial || "\n"} />,
 		taglineEl,
+	);
+}
+
+const collabEl = document.getElementById("demo-collab");
+if (collabEl) {
+	collabEl.innerHTML = "";
+	renderer.render(
+		<CollabDemo initial={collabEl.dataset.initial || "\n"} />,
+		collabEl,
 	);
 }

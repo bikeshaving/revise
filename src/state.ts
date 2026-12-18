@@ -1,15 +1,45 @@
 import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
-import {EditHistory} from "./history.js";
+import {EditHistory, revertible} from "./history.js";
+import type {HistoryGroup} from "./history.js";
 import {Keyer} from "./keyer.js";
+import {
+	addEdit,
+	compareIds,
+	createLog,
+	forgetCopy,
+	joinLog,
+	readValue,
+	receiveMessage,
+	revertEdits,
+	reverting,
+	snapshotLog,
+	trimLog,
+} from "./merge.js";
+import type {
+	EditId,
+	Log,
+	StateMessage,
+	StateSnapshot,
+	StateVersion,
+} from "./merge.js";
 
-const _value = Symbol.for("EditableState._value");
+const _log = Symbol.for("EditableState._log");
 const _history = Symbol.for("EditableState._history");
 const _keyer = Symbol.for("EditableState._keyer");
 const _selection = Symbol.for("EditableState._selection");
 const _source = Symbol.for("EditableState._source");
+const _send = Symbol.for("EditableState._send");
+const _foreign = Symbol.for("EditableState._foreign");
+const _generation = Symbol.for("EditableState._generation");
+const _canRevertCache = Symbol.for("EditableState._canRevertCache");
+const _canRevert = Symbol.for("EditableState._canRevert");
+const _revert = Symbol.for("EditableState._revert");
+const _hint = Symbol.for("EditableState._hint");
 
 export type {SelectionRange};
+export type {EditId, StateMessage, StateSnapshot, StateVersion};
+export type {HistoryGroup};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	const ops = edit.operations();
@@ -39,22 +69,205 @@ export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	return {start: start!, end: end!, direction: "none"};
 }
 
+/**
+ * Where `index` in the old text ends up after `edit`. An index inside
+ * deleted text moves to where the deletion was. An index where text is
+ * inserted stays before the insertion, unless `after` is true.
+ */
+function mapIndex(edit: Edit, index: number, after: boolean): number {
+	let oldIndex = 0;
+	let newIndex = 0;
+	for (const op of edit.operations()) {
+		if (op.type === "insert") {
+			if (index === oldIndex && !after) {
+				return newIndex;
+			}
+
+			newIndex += op.value.length;
+		} else {
+			const length = op.end - op.start;
+			if (index < oldIndex + length) {
+				return op.type === "retain" ? newIndex + index - oldIndex : newIndex;
+			}
+
+			oldIndex += length;
+			if (op.type === "retain") {
+				newIndex += length;
+			}
+		}
+	}
+
+	return newIndex + index - oldIndex;
+}
+
+/**
+ * Moves a selection through an edit which someone else made. Text inserted
+ * at either end of a range stays outside it, and text inserted at a caret
+ * goes after the caret.
+ */
+export function mapSelection(
+	selection: SelectionRange,
+	edit: Edit,
+): SelectionRange {
+	if (selection.start === selection.end) {
+		const index = mapIndex(edit, selection.start, false);
+		return {start: index, end: index, direction: selection.direction};
+	}
+
+	const start = mapIndex(edit, selection.start, true);
+	const end = Math.max(start, mapIndex(edit, selection.end, false));
+	return {start, end, direction: selection.direction};
+}
+
+export interface EditableStateOptions {
+	value?: string;
+
+	/**
+	 * A name for this copy of the document which no other copy uses, for
+	 * ordering its edits among everyone else's. Generated if not given, but
+	 * a server which hands out ids is safer from collisions.
+	 */
+	id?: string;
+
+	/** Called with the message for each local edit, to send to other copies. */
+	send?: (message: StateMessage) => void;
+
+	/**
+	 * Joins a document already being edited, from another copy's
+	 * `snapshot()`, instead of starting from `value`.
+	 */
+	snapshot?: StateSnapshot;
+
+	/**
+	 * Resumes this copy, history and all, from what `save()` returned. It is
+	 * the same copy, with the same id: only one may resume a save, or two
+	 * copies would share an id.
+	 */
+	saved?: SavedState;
+}
+
+/**
+ * A copy of the document with its undo history, as plain data, from which it
+ * can be resumed. Each part stores as rows: the snapshot's base and messages,
+ * and a row for each step of the history, which refers to messages by id.
+ */
+export interface SavedState {
+	/** The copy's id, which resuming keeps. */
+	id: string;
+
+	snapshot: StateSnapshot;
+
+	/** The steps of the history, from the bottom of each stack to the top. */
+	history: SavedHistoryStep[];
+}
+
+export interface SavedHistoryStep {
+	/** Which stack the step is on, or "current" for the step being typed. */
+	stack: "undo" | "redo" | "current";
+
+	/** The step's own edits, then the reverts which undid and redid it. */
+	ids: EditId[];
+
+	/** How many of the ids are the step's own edits. */
+	edits: number;
+
+	/** Whether undo or redo passed over the step, which had nothing to take back. */
+	skipped: boolean;
+
+	/**
+	 * The parts of the change which last did, undid or redid the step, if
+	 * nothing from outside the history has changed the document since. Then
+	 * undoing or redoing it needs no rebuilding.
+	 */
+	edit?: Array<string | number>;
+}
+
+function generateId(): string {
+	return Math.random().toString(36).slice(2, 10);
+}
+
+/**
+ * An editable document: its value, selection and undo history.
+ *
+ * Every state is a copy of the document. It works alone, or with other
+ * copies: pass each local edit's message to the others with `send`, and give
+ * theirs to `receive()`. Messages can arrive in any order and more than once,
+ * by any route: through a server, which is a copy like any other, or between
+ * peers. Copies which have received the same edits have the same value. Undo
+ * takes back this copy's own edits and leaves everyone else's in place.
+ *
+ * Each copy keeps a log of edits, from which it merges the edits of others.
+ * See Log, in merge.ts.
+ */
 export class EditableState {
-	declare [_value]: string;
+	/** The edits, and the union string which merges them. */
+	declare [_log]: Log;
 	declare [_history]: EditHistory;
 	declare [_keyer]: Keyer;
 	declare [_selection]: SelectionRange | undefined;
 	declare [_source]: string | null;
-	constructor(options?: {value?: string}) {
-		this[_value] = options?.value ?? "";
+	declare [_send]: ((message: StateMessage) => void) | undefined;
+
+	/**
+	 * Counts the changes to the value from outside the history: remote edits,
+	 * and local edits which skip it.
+	 */
+	declare [_foreign]: number;
+
+	/** Changes on every change to the value or the history. */
+	declare [_generation]: number;
+
+	/** Whether undo and redo could change anything, as of a generation. */
+	declare [_canRevertCache]: {
+		generation: number;
+		results: Map<string, boolean>;
+	};
+
+	constructor(options?: EditableStateOptions) {
+		const saved = options?.saved;
+		const snapshot = saved ? saved.snapshot : options?.snapshot;
+		const id = saved ? saved.id : options?.id ?? generateId();
+		this[_log] = snapshot
+			? joinLog(id, snapshot)
+			: createLog(id, options?.value ?? "");
 		this[_history] = new EditHistory();
+		if (saved) {
+			// Steps saved with their change are exact as they were: nothing has
+			// happened since, and none of the count of outside changes, 0, either.
+			for (const step of saved.history) {
+				const group = {
+					ids: step.ids,
+					edits: step.edits,
+					edit: step.edit ? new Edit(step.edit) : null,
+					mark: step.edit ? 0 : -1,
+					skipped: step.skipped,
+				};
+				if (step.stack === "current") {
+					this[_history].current = group;
+				} else if (step.stack === "undo") {
+					this[_history].undoStack.push(group);
+				} else {
+					this[_history].redoStack.push(group);
+				}
+			}
+		}
+
 		this[_keyer] = new Keyer();
 		this[_selection] = undefined;
 		this[_source] = null;
+		this[_send] = options?.send;
+		this[_foreign] = 0;
+		this[_generation] = 0;
+		this[_canRevertCache] = {generation: -1, results: new Map()};
+	}
+
+	/** The name of this copy of the document. */
+	get id(): string {
+		return this[_log].id;
 	}
 
 	get value(): string {
-		return this[_value];
+		return readValue(this[_log]);
 	}
 
 	get history(): EditHistory {
@@ -73,6 +286,46 @@ export class EditableState {
 		return this[_source];
 	}
 
+	/**
+	 * For each copy, the highest clock of the edits from it which this one
+	 * has. Report it to the others for their calls to `trim()`.
+	 */
+	get version(): StateVersion {
+		return Object.fromEntries(this[_log].version);
+	}
+
+	/**
+	 * The edits which trim() has discarded, as a version. This copy can take
+	 * messages from another only if that one had all of these; otherwise,
+	 * start again from the full history.
+	 */
+	get trimmed(): StateVersion {
+		return Object.fromEntries(this[_log].trimmed);
+	}
+
+	/** The number of edits in the log. */
+	get size(): number {
+		return this[_log].entries.length;
+	}
+
+	/**
+	 * The oldest edit which undo or redo here could still revert, if any.
+	 * Report it to the other copies with `version`, for their calls to
+	 * `trim()`: none of them may discard it while this copy may revert it.
+	 */
+	get reach(): EditId | undefined {
+		let reach: EditId | undefined;
+		for (const group of this[_history].groups()) {
+			for (const id of group.ids) {
+				if (!reach || compareIds(id, reach) < 0) {
+					reach = id;
+				}
+			}
+		}
+
+		return reach;
+	}
+
 	applyEdit(
 		edit: Edit,
 		options?: string | {source?: string; history?: boolean},
@@ -87,54 +340,266 @@ export class EditableState {
 		}
 
 		edit = edit.normalize();
-		this[_value] = edit.apply(this[_value]);
-		this[_keyer].transform(edit);
-		if (recordHistory && source !== "history") {
-			this[_history].append(edit);
+		this[_generation]++;
+		let message: StateMessage | undefined;
+		if (edit.parts.length > 1) {
+			message = addEdit(this[_log], edit);
+			if (this[_send]) {
+				this[_send](message);
+			}
 		}
+
+		this[_keyer].transform(edit);
+		if (message && recordHistory && source !== "history") {
+			this[_history].append(edit, message.id, this[_foreign]);
+		} else if (message) {
+			// Edits on either side of one outside the history are not grouped.
+			this[_foreign]++;
+			this[_history].checkpoint();
+		}
+
 		this[_selection] = selectionRangeFromEdit(edit);
 		this[_source] = source ?? null;
+	}
+
+	/**
+	 * Takes a message from another copy of the document, in any order and
+	 * more than once. Returns whether the value changed.
+	 *
+	 * The selection moves with the text around it, instead of jumping to the
+	 * remote change, and the history keeps its place.
+	 */
+	receive(message: StateMessage): boolean {
+		const edit = receiveMessage(this[_log], message);
+		if (!edit) {
+			return false;
+		}
+
+		// Local edits on either side of a remote edit are not grouped.
+		this[_foreign]++;
+		this[_generation]++;
+		this[_history].checkpoint();
+		this[_keyer].transform(edit);
+		if (this[_selection]) {
+			this[_selection] = mapSelection(this[_selection], edit);
+		}
+
+		this[_source] = "remote";
+		return true;
+	}
+
+	/**
+	 * Records where the selection is, so that remote edits can move it with
+	 * the text around it. Editable calls this as the selection changes.
+	 */
+	select(selection: SelectionRange | undefined): void {
+		this[_selection] = selection && {...selection};
 	}
 
 	setValue(
 		newValue: string,
 		options?: string | {source?: string; history?: boolean},
 	): void {
-		const edit = Edit.diff(this[_value], newValue);
+		const edit = Edit.diff(this.value, newValue);
 		this.applyEdit(edit, options);
 	}
 
+	/**
+	 * Takes back the latest group of this copy's edits, leaving everyone
+	 * else's in place. Skips groups which have nothing left to take back,
+	 * such as text which someone else has since deleted.
+	 */
 	undo(): boolean {
-		const edit = this[_history].undo();
-		if (!edit) return false;
-		this.applyEdit(edit, "history");
-		return true;
+		this[_generation]++;
+		return this[_history].undo((group) => this[_revert](group));
 	}
 
 	redo(): boolean {
-		const edit = this[_history].redo();
-		if (!edit) return false;
-		this.applyEdit(edit, "history");
-		return true;
+		this[_generation]++;
+		return this[_history].redo((group) => this[_revert](group));
 	}
 
+	/**
+	 * Whether undo() would change anything. A group whose text others have
+	 * since taken back has nothing to undo, and doesn't count.
+	 */
 	canUndo(): boolean {
-		return this[_history].canUndo();
+		const {current, undoStack} = this[_history];
+		return this[_canRevert]("undo", [
+			...(current ? [current] : []),
+			...undoStack.slice().reverse(),
+		]);
 	}
 
+	/** Whether redo() would change anything. */
 	canRedo(): boolean {
-		return this[_history].canRedo();
+		return this[_canRevert]("redo", this[_history].redoStack.slice().reverse());
 	}
 
 	checkpoint(): void {
 		this[_history].checkpoint();
 	}
 
+	/**
+	 * Starts over with a new value and an empty history, as a new document:
+	 * every copy must reset to the same value.
+	 */
 	reset(value = ""): void {
-		this[_value] = value;
+		this[_log] = createLog(this[_log].id, value);
+		this[_generation]++;
 		this[_history] = new EditHistory();
 		this[_keyer] = new Keyer();
 		this[_selection] = undefined;
 		this[_source] = "reset";
+	}
+
+	/**
+	 * This copy, with its undo history, as plain data, from which it can be
+	 * resumed with the `saved` option. Only one copy may resume it.
+	 */
+	save(): SavedState {
+		const {current, undoStack, redoStack} = this[_history];
+		const step = (
+			group: HistoryGroup,
+			stack: SavedHistoryStep["stack"],
+		): SavedHistoryStep => ({
+			stack,
+			ids: group.ids.slice(),
+			edits: group.edits,
+			skipped: group.skipped,
+			...(group.mark === this[_foreign] && group.edit !== null
+				? {edit: group.edit.parts.slice()}
+				: {}),
+		});
+		return {
+			id: this.id,
+			snapshot: this.snapshot(),
+			history: [
+				...undoStack.map((group) => step(group, "undo")),
+				...(current ? [step(current, "current")] : []),
+				...redoStack.map((group) => step(group, "redo")),
+			],
+		};
+	}
+
+	/**
+	 * The document as a base and the messages since, from which a new copy
+	 * can start with the `snapshot` option. Each part is plain data, which
+	 * stores as rows: a base for each version trimmed to, and a message for
+	 * each edit. It holds the log, so call `trim()` first to keep it small.
+	 */
+	snapshot(): StateSnapshot {
+		return snapshotLog(this[_log]);
+	}
+
+	/**
+	 * Discards the start of the log, which no message still to come can be
+	 * concurrent with, and which no copy can still revert, to save memory.
+	 * Messages are still accepted in any order afterwards.
+	 *
+	 * `versions` maps the id of each other copy to a `version` it reported,
+	 * which may be out of date. Every copy of the document must be accounted
+	 * for, including any which started from a snapshot, either there or by
+	 * having sent this one an edit. A copy with neither keeps everything from
+	 * being discarded. A copy which has never had company can trim with no
+	 * versions.
+	 *
+	 * An edit can go once each other copy is known to have integrated it: the
+	 * latest edit received from it had seen it, or it reported a version
+	 * which includes it, and this copy has integrated every edit that copy
+	 * had made by then. Any message still to come from it was made after it
+	 * saw the edit.
+	 *
+	 * `reaches` are the `reach` other copies reported with those versions.
+	 * Nothing from the oldest of them on, or from this copy's own, is
+	 * discarded. A copy with a revert on its way keeps it in its reach until
+	 * the revert is in the version it reports.
+	 *
+	 * Returns the number of edits discarded.
+	 */
+	trim(
+		versions: Record<string, StateVersion> = {},
+		reaches: Array<EditId | undefined> = [],
+	): number {
+		let keep = this.reach;
+		for (const reach of reaches) {
+			if (reach && (!keep || compareIds(reach, keep) < 0)) {
+				keep = reach;
+			}
+		}
+
+		return trimLog(this[_log], versions, keep);
+	}
+
+	/**
+	 * Stops waiting for a copy which has left for good, so that trim() can
+	 * discard edits it had not seen. The copy must send nothing more which it
+	 * made before this one forgot it, and make no new edits.
+	 */
+	forget(id: string): void {
+		forgetCopy(this[_log], id);
+	}
+
+	/**
+	 * Takes a group back, or forward again, by reverting its edits, and sends
+	 * the revert. Returns null if nothing was left of it to take back.
+	 */
+	[_revert](
+		group: HistoryGroup,
+	): {id: EditId; edit: Edit; mark: number} | null {
+		const result = revertEdits(
+			this[_log],
+			revertible(group),
+			this[_hint](group),
+		);
+		if (!result) {
+			return null;
+		}
+
+		const {message, edit} = result;
+		if (this[_send]) {
+			this[_send](message);
+		}
+
+		this[_keyer].transform(edit);
+		this[_selection] = selectionRangeFromEdit(edit);
+		this[_source] = "history";
+		return {id: message.id, edit, mark: this[_foreign]};
+	}
+
+	/**
+	 * The change which taking a group back or forward makes, if it is known
+	 * without working it out from the log: nothing from outside the history
+	 * has changed the value since the group last changed.
+	 */
+	[_hint](group: HistoryGroup): Edit | undefined {
+		return group.mark === this[_foreign] && group.edit !== null
+			? group.edit.invert().normalize()
+			: undefined;
+	}
+
+	[_canRevert](kind: string, groups: HistoryGroup[]): boolean {
+		const cache = this[_canRevertCache];
+		if (cache.generation !== this[_generation]) {
+			cache.results.clear();
+			cache.generation = this[_generation];
+		}
+
+		let result = cache.results.get(kind);
+		if (result === undefined) {
+			result = groups.some((group) => {
+				if (group.skipped) {
+					return false;
+				}
+
+				const hint = this[_hint](group);
+				return hint
+					? hint.parts.length > 1
+					: !!reverting(this[_log], revertible(group));
+			});
+			cache.results.set(kind, result);
+		}
+
+		return result;
 	}
 }

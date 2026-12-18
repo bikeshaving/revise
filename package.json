@@ -34,6 +34,11 @@
       "import": "./dist/state.js",
       "require": "./dist/state.cjs"
     },
+    "./format.js": {
+      "types": "./dist/format.d.ts",
+      "import": "./dist/format.js",
+      "require": "./dist/format.cjs"
+    },
     ".": {
       "types": "./dist/contentarea.d.ts",
       "import": "./dist/contentarea.js",
@@ -73,6 +78,7 @@
     "test:e2e": "NODE_PATH=website/node_modules bun e2e/build.ts && playwright test",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
+    "example:server": "NODE_PATH=website/node_modules bun examples/server/server.ts",
     "prepublishOnly": "echo 'ERROR: Cannot publish from root directory. Use libuild publish instead.' && exit 1"
   },
   "devDependencies": {

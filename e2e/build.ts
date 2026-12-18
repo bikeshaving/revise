@@ -10,37 +10,25 @@
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
+import {repositorySource} from "../scripts/repository-source.ts";
+
 const root = fileURLToPath(new URL("..", import.meta.url));
-const fixtures = ["todo", "blockquote", "rerender", "core", "pending"];
+const fixtures = [
+	"todo",
+	"blockquote",
+	"rerender",
+	"core",
+	"pending",
+	"collab",
+];
 
 const result = await Bun.build({
 	entrypoints: fixtures.map((name) =>
-		join(root, "e2e/fixtures", `${name}.tsx`)),
+		join(root, "e2e/fixtures", `${name}.tsx`),
+	),
 	outdir: join(root, "e2e/fixtures/dist"),
 	target: "browser",
-	plugins: [
-		{
-			name: "repository-source",
-			setup(build) {
-				build.onResolve(
-					{filter: /^@b9g\/revise\//},
-					({path}) => ({
-						path: join(
-							root,
-							"src",
-							path.slice("@b9g/revise/".length).replace(/\.js$/, ".ts"),
-						),
-					}),
-				);
-				build.onResolve(
-					{filter: /^@b9g\/crankeditable$/},
-					() => ({
-						path: join(root, "packages/crankeditable/src/crank-editable.ts"),
-					}),
-				);
-			},
-		},
-	],
+	plugins: [repositorySource],
 });
 
 if (!result.success) {
