@@ -227,7 +227,10 @@ test.describe("Collaboration server with a data file", () => {
 	test("clients carry on across a restart", async ({browser}) => {
 		test.setTimeout(90_000);
 		const restartPort = port + 50;
-		const data = join(mkdtempSync(join(tmpdir(), "revise-")), "document.jsonl");
+		const data = join(
+			mkdtempSync(join(tmpdir(), "revise-")),
+			"document.revise",
+		);
 		const start = () => {
 			const child = spawn(
 				"bun",

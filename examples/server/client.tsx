@@ -11,6 +11,7 @@ import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
+import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
 import type {StateMessage, StateVersion} from "@b9g/revise/state.js";
 
 import {covers, PROTOCOL} from "./protocol.ts";
@@ -19,7 +20,12 @@ import type {ToClient, ToServer} from "./protocol.ts";
 const _generation = Symbol.for("Link._generation");
 const _upAt = Symbol.for("Link._upAt");
 const _downAt = Symbol.for("Link._downAt");
+const _held = Symbol.for("Link._held");
+const _outbox = Symbol.for("Link._outbox");
+const _inbox = Symbol.for("Link._inbox");
 const _delay = Symbol.for("Link._delay");
+const _deliver = Symbol.for("Link._deliver");
+const _transmit = Symbol.for("Link._transmit");
 const _drop = Symbol.for("Link._drop");
 
 /** How often to tell the server what this client has. */
@@ -28,37 +34,50 @@ const REPORT_INTERVAL = 2000;
 /** How long without a word from the server before the connection is lost. */
 const SILENCE = 3 * REPORT_INTERVAL;
 
+/** What travels over a connection: JSON, or edits in the binary format. */
+type Frame = string | Uint8Array;
+
 /**
  * A WebSocket behind a simulated network. Each direction stays in order, as
  * it would over TCP, but every message waits for the latency, give or take
- * the jitter. Killing the connection loses whatever is in flight; freezing
- * it loses everything sent either way while the socket stays open, like a
- * network which has gone away without saying so.
+ * the jitter. Killing the connection loses whatever is in flight. Freezing
+ * it holds everything sent either way while the socket stays open, like a
+ * network which has gone quiet without saying so: what it held arrives if
+ * it thaws before the connection is given up on.
  */
 class Link {
 	latency: number;
 	jitter: number;
-	frozen: boolean;
 	socket: WebSocket | undefined;
 
 	/** In flight in each direction. */
 	up: number;
 	down: number;
+
+	/** Bytes of edits sent and received, and what they would be as JSON. */
+	sent: number;
+	received: number;
+	json: number;
 	onOpen: () => void;
-	onMessage: (data: ToClient) => void;
+	onMessage: (data: ToClient | Uint8Array) => void;
 	onClose: () => void;
 	onChange: () => void;
 	declare [_generation]: number;
 	declare [_upAt]: number;
 	declare [_downAt]: number;
+	declare [_held]: Array<{up: boolean; frame: Frame}> | undefined;
+	declare [_outbox]: Frame[];
+	declare [_inbox]: Frame[];
 
 	constructor() {
 		this.latency = 0;
 		this.jitter = 0;
-		this.frozen = false;
 		this.socket = undefined;
 		this.up = 0;
 		this.down = 0;
+		this.sent = 0;
+		this.received = 0;
+		this.json = 0;
 		this.onOpen = () => {};
 		this.onMessage = () => {};
 		this.onClose = () => {};
@@ -66,30 +85,54 @@ class Link {
 		this[_generation] = 0;
 		this[_upAt] = 0;
 		this[_downAt] = 0;
+		this[_held] = undefined;
+		this[_outbox] = [];
+		this[_inbox] = [];
 	}
 
 	get open(): boolean {
 		return this.socket?.readyState === WebSocket.OPEN;
 	}
 
+	get frozen(): boolean {
+		return this[_held] !== undefined;
+	}
+
+	set frozen(frozen: boolean) {
+		const held = this[_held];
+		if (frozen) {
+			this[_held] ??= [];
+		} else if (held) {
+			this[_held] = undefined;
+			for (const {up, frame} of held) {
+				if (up) {
+					this[_transmit](frame);
+				} else {
+					this[_deliver](frame);
+				}
+			}
+		}
+	}
+
 	connect(): void {
 		const generation = ++this[_generation];
 		const socket = new WebSocket(`ws://${location.host}/socket`);
+		socket.binaryType = "arraybuffer";
 		this.socket = socket;
 		socket.onopen = () => generation === this[_generation] && this.onOpen();
 		socket.onmessage = (event) => {
-			if (generation !== this[_generation] || this.frozen) {
+			if (generation !== this[_generation]) {
 				return;
 			}
 
-			this[_downAt] = this[_delay](this[_downAt]);
-			this.down++;
-			setTimeout(() => {
-				if (generation === this[_generation]) {
-					this.down--;
-					this.onMessage(JSON.parse(event.data));
-				}
-			}, this[_downAt] - Date.now());
+			const frame: Frame = typeof event.data === "string"
+				? event.data
+				: new Uint8Array(event.data);
+			if (this[_held]) {
+				this[_held].push({up: false, frame});
+			} else {
+				this[_deliver](frame);
+			}
 		};
 		socket.onclose = () => {
 			if (generation === this[_generation]) {
@@ -99,23 +142,17 @@ class Link {
 		};
 	}
 
-	send(data: ToServer): void {
-		const socket = this.socket;
-		if (!socket || !this.open || this.frozen) {
+	send(data: ToServer | Uint8Array): void {
+		if (!this.socket || !this.open) {
 			return;
 		}
 
-		const generation = this[_generation];
-		this[_upAt] = this[_delay](this[_upAt]);
-		this.up++;
-		this.onChange();
-		setTimeout(() => {
-			if (generation === this[_generation]) {
-				this.up--;
-				socket.send(JSON.stringify(data));
-				this.onChange();
-			}
-		}, this[_upAt] - Date.now());
+		const frame = data instanceof Uint8Array ? data : JSON.stringify(data);
+		if (this[_held]) {
+			this[_held].push({up: true, frame});
+		} else {
+			this[_transmit](frame);
+		}
 	}
 
 	/** Closes the connection, losing what is in flight. */
@@ -127,6 +164,49 @@ class Link {
 		this.onClose();
 	}
 
+	// Each timer takes the oldest frame, rather than its own, so frames keep
+	// their order even when timers fire out of order: a stream of edits
+	// depends on it.
+	[_transmit](frame: Frame): void {
+		const socket = this.socket;
+		const generation = this[_generation];
+		this[_upAt] = this[_delay](this[_upAt]);
+		this[_outbox].push(frame);
+		this.up++;
+		this.onChange();
+		setTimeout(() => {
+			if (generation === this[_generation]) {
+				const frame = this[_outbox].shift()!;
+				this.up--;
+				socket!.send(frame);
+				if (typeof frame !== "string") {
+					this.sent += frame.length;
+				}
+
+				this.onChange();
+			}
+		}, this[_upAt] - Date.now());
+	}
+
+	[_deliver](frame: Frame): void {
+		const generation = this[_generation];
+		this[_downAt] = this[_delay](this[_downAt]);
+		this[_inbox].push(frame);
+		this.down++;
+		setTimeout(() => {
+			if (generation === this[_generation]) {
+				const frame = this[_inbox].shift()!;
+				this.down--;
+				if (typeof frame === "string") {
+					this.onMessage(JSON.parse(frame));
+				} else {
+					this.received += frame.length;
+					this.onMessage(frame);
+				}
+			}
+		}, this[_downAt] - Date.now());
+	}
+
 	[_delay](at: number): number {
 		const delay = this.latency + (Math.random() * 2 - 1) * this.jitter;
 		return Math.max(at, Date.now() + Math.max(0, delay));
@@ -136,7 +216,23 @@ class Link {
 		this.socket = undefined;
 		this.up = this.down = 0;
 		this[_upAt] = this[_downAt] = 0;
+		this[_outbox] = [];
+		this[_inbox] = [];
+		if (this[_held]) {
+			this[_held] = [];
+		}
 	}
+}
+
+const utf8 = new TextEncoder();
+
+/** How many bytes a message takes as JSON. */
+function jsonSize(message: StateMessage): number {
+	return utf8.encode(JSON.stringify(message)).length;
+}
+
+function formatBytes(bytes: number): string {
+	return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} kB`;
 }
 
 function *Client(this: Context) {
@@ -154,12 +250,43 @@ function *Client(this: Context) {
 	let retry: ReturnType<typeof setTimeout> | undefined;
 	const link = new Link();
 
+	/** The streams of edits each way, which start afresh with each connection. */
+	let encoder = new MessageEncoder();
+	let decoder = new MessageDecoder();
+	const sendEdits = (messages: StateMessage[]): void => {
+		if (messages.length) {
+			link.send(encoder.encode(messages));
+			for (const message of messages) {
+				link.json += jsonSize(message);
+			}
+		}
+	};
+
 	const confirm = (version: StateVersion): void => {
 		unconfirmed = unconfirmed.filter((message) => !covers(version, message.id));
 	};
 
 	link.onMessage = (data) => this.refresh(() => {
 		heard = Date.now();
+		if (data instanceof Uint8Array) {
+			let messages: StateMessage[];
+			try {
+				messages = decoder.decode(data);
+			} catch (err) {
+				// The stream is broken: start a new connection.
+				console.error(err);
+				link.kill();
+				return;
+			}
+
+			for (const message of messages) {
+				link.json += jsonSize(message);
+				state?.receive(message);
+			}
+
+			return;
+		}
+
 		switch (data.type) {
 			case "refused":
 				refused = data.reason;
@@ -177,23 +304,15 @@ function *Client(this: Context) {
 						send(message) {
 							unconfirmed.push(message);
 							if (welcomed) {
-								link.send({type: "edit", message});
+								sendEdits([message]);
 							}
 						},
 					});
 				} else {
-					for (const message of data.messages) {
-						state!.receive(message);
-					}
-
+					// What this client missed follows the welcome.
 					confirm(data.version);
-					for (const message of unconfirmed) {
-						link.send({type: "edit", message});
-					}
+					sendEdits(unconfirmed);
 				}
-				break;
-			case "edit":
-				state?.receive(data.message);
 				break;
 			case "version":
 				confirm(data.version);
@@ -219,6 +338,8 @@ function *Client(this: Context) {
 
 	link.onOpen = () => this.refresh(() => {
 		heard = Date.now();
+		encoder = new MessageEncoder();
+		decoder = new MessageDecoder();
 		link.send({
 			type: "hello",
 			protocol: PROTOCOL,
@@ -351,6 +472,10 @@ function *Client(this: Context) {
 					</button>
 					<span class="in-flight">
 						↑{link.up} ↓{link.down}
+					</span>
+					<span class="bytes">
+						Edits: {formatBytes(link.sent + link.received)}, which would be{" "}
+						{formatBytes(link.json)} as JSON
 					</span>
 				</fieldset>
 				{state

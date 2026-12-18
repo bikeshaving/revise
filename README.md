@@ -257,5 +257,53 @@ stay away too long.
 one document, with a client page: new clients join from a snapshot, clients
 which reconnect are sent what they missed and resend what they made
 offline, and the server trims its log and forgets clients which stay away
-too long. Run it with `npm run example:server` and open
-http://localhost:3000 in several windows.
+too long. Edits travel, and are stored, in the binary format below. Run it
+with `npm run example:server` and open http://localhost:3000 in several
+windows.
+
+### `@b9g/revise/format.js`
+
+A compact binary format for messages. A stream is a version byte and then
+messages, each encoded against the ones before it: a keystroke which
+follows the same copy's last keystroke takes one byte and its text, so
+typing comes to two or three bytes a keystroke, where JSON takes about
+seventy. Text is WTF-8, so any string survives, and the encoding is
+canonical, so the bytes of a message can be hashed or signed.
+
+Because each message depends on the ones before it, a stream must be read
+whole and in order, as over a WebSocket or from a file which is only
+appended to. Use one stream for each connection, in each direction, and
+start a new one with each connection. Messages which may arrive in any
+order should each be a stream of their own (about 30 bytes for a
+keystroke).
+
+```js
+import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
+
+const encoder = new MessageEncoder();
+const state = new EditableState({
+  id: "alice",
+  send: (message) => socket.send(encoder.encode(message)),
+});
+
+const decoder = new MessageDecoder();
+socket.binaryType = "arraybuffer";
+socket.onmessage = (event) => {
+  for (const message of decoder.decode(new Uint8Array(event.data))) {
+    state.receive(message);
+  }
+};
+```
+
+- `new MessageEncoder()` — `encode(messages): Uint8Array` takes a message
+  or several, and returns the bytes which follow those it returned before;
+  the first bytes start with the version. If a message cannot be encoded,
+  it throws and the stream is left as it was.
+- `new MessageDecoder()` — `decode(bytes): StateMessage[]` takes the stream
+  in pieces of any size, and returns the messages each piece completes.
+  `buffered` is how many bytes it holds of a message still to finish. It
+  throws a `FormatError` for bytes which are not a valid stream, after which
+  it cannot go on.
+- `encodeMessages(messages)` and `decodeMessages(bytes)` — A whole stream at
+  once.
+

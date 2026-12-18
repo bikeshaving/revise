@@ -12,17 +12,19 @@
  * client's edits and passes them on to the other clients.
  *
  * It keeps two things. The history is every edit it has had, in the order
- * it got them, kept for good (in DATA, if given). The state holds the
+ * it got them, kept for good (in DATA, if given, as one stream of the
+ * binary format, appended to as edits arrive). The state holds the
  * document, and trims its log once every client has caught up, so it stays
  * small. A client can come back after any length of time, with any edits
  * made offline: if it had not seen something the state has trimmed, the
  * server starts the state again from the history before taking its edits.
  */
-import {appendFileSync, existsSync, readFileSync} from "node:fs";
+import {appendFileSync, existsSync, readFileSync, truncateSync} from "node:fs";
 
 import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
+import {MessageDecoder, MessageEncoder} from "../../src/format.ts";
 import {EditableState} from "../../src/state.ts";
 import type {EditId, StateMessage, StateVersion} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
@@ -47,14 +49,24 @@ function rebuild(): EditableState {
 	return state;
 }
 
+/** Encodes the history as the data file has it, to append to it. */
+const file = new MessageEncoder();
 if (DATA && existsSync(DATA)) {
-	for (const line of readFileSync(DATA, "utf8").split("\n")) {
-		if (line) {
-			const message: StateMessage = JSON.parse(line);
-			history.push(message);
-			inHistory.add(keyOf(message));
-		}
+	const bytes = readFileSync(DATA);
+	const decoder = new MessageDecoder();
+	for (const message of decoder.decode(bytes)) {
+		history.push(message);
+		inHistory.add(keyOf(message));
 	}
+
+	if (decoder.buffered) {
+		// The server stopped partway through writing an edit, which its
+		// client will send again.
+		truncateSync(DATA, bytes.length - decoder.buffered);
+	}
+
+	// Brings the encoder to the end of the file, discarding the bytes.
+	file.encode(history);
 }
 
 let state = rebuild();
@@ -69,11 +81,27 @@ const versions = new Map<string, StateVersion>();
 /** When each disconnected client left. */
 const away = new Map<string, number>();
 
-type Socket = ServerWebSocket<{id?: string}>;
+/**
+ * Each connection carries a stream of the binary format each way, which
+ * starts afresh with the connection.
+ */
+interface Connection {
+	id?: string;
+	encoder: MessageEncoder;
+	decoder: MessageDecoder;
+}
+
+type Socket = ServerWebSocket<Connection>;
 const sockets = new Set<Socket>();
 
 function send(socket: Socket, data: ToClient): void {
 	socket.send(JSON.stringify(data));
+}
+
+function sendMessages(socket: Socket, messages: StateMessage[]): void {
+	if (messages.length) {
+		socket.send(socket.data.encoder.encode(messages));
+	}
 }
 
 /** How far back each client's undo can still revert, as it last reported. */
@@ -95,6 +123,37 @@ setInterval(() => {
 
 	trim();
 }, Math.min(GRACE, 10_000));
+
+function onEdits(socket: Socket, bytes: Uint8Array): void {
+	const fresh: StateMessage[] = [];
+	for (const message of socket.data.decoder.decode(bytes)) {
+		const key = keyOf(message);
+		// A client resends edits after reconnecting, in case they were lost.
+		if (!inHistory.has(key)) {
+			history.push(message);
+			inHistory.add(key);
+			fresh.push(message);
+		}
+	}
+
+	if (!fresh.length) {
+		return;
+	}
+
+	if (DATA) {
+		appendFileSync(DATA, file.encode(fresh));
+	}
+
+	for (const message of fresh) {
+		state.receive(message);
+	}
+
+	for (const other of sockets) {
+		if (other !== socket && other.data.id) {
+			sendMessages(other, fresh);
+		}
+	}
+}
 
 function onMessage(socket: Socket, data: ToServer): void {
 	if (data.type !== "hello" && socket.data.id == null) {
@@ -142,35 +201,11 @@ function onMessage(socket: Socket, data: ToServer): void {
 			away.delete(data.id);
 			versions.set(data.id, version);
 			reaches.set(data.id, data.reach);
-			send(socket, {
-				type: "welcome",
-				id: data.id,
-				version: state.version,
-				messages: history.filter((message) => !covers(version, message.id)),
-			});
-			return;
-		}
-
-		case "edit": {
-			const {message} = data;
-			const key = keyOf(message);
-			if (inHistory.has(key)) {
-				// A client resends edits after reconnecting, in case they were lost.
-				return;
-			}
-
-			history.push(message);
-			inHistory.add(key);
-			if (DATA) {
-				appendFileSync(DATA, JSON.stringify(message) + "\n");
-			}
-
-			state.receive(message);
-			for (const other of sockets) {
-				if (other !== socket && other.data.id) {
-					send(other, {type: "edit", message});
-				}
-			}
+			send(socket, {type: "welcome", id: data.id, version: state.version});
+			sendMessages(
+				socket,
+				history.filter((message) => !covers(version, message.id)),
+			);
 			return;
 		}
 
@@ -200,12 +235,14 @@ if (!build.success) {
 const client = await build.outputs[0].text();
 const page = Bun.file(new URL("./index.html", import.meta.url).pathname);
 
-const server = Bun.serve<{id?: string}>({
+const server = Bun.serve<Connection>({
 	port: Number(process.env.PORT) || 3000,
 	fetch(request, server) {
 		const {pathname} = new URL(request.url);
 		if (pathname === "/socket") {
-			return server.upgrade(request, {data: {}})
+			return server.upgrade(request, {
+				data: {encoder: new MessageEncoder(), decoder: new MessageDecoder()},
+			})
 				? undefined
 				: new Response("Expected a WebSocket", {status: 400});
 		} else if (pathname === "/client.js") {
@@ -233,7 +270,19 @@ const server = Bun.serve<{id?: string}>({
 			sockets.add(socket);
 		},
 		message(socket, data) {
-			onMessage(socket, JSON.parse(String(data)));
+			if (typeof data === "string") {
+				onMessage(socket, JSON.parse(data));
+			} else if (socket.data.id != null) {
+				// Edits, which count only after the handshake.
+				try {
+					onEdits(socket, data);
+				} catch (err) {
+					// The stream is broken. The client reconnects with a new one
+					// and sends its edits again.
+					console.error(err);
+					socket.close(1007, "Bad edits");
+				}
+			}
 		},
 		close(socket) {
 			sockets.delete(socket);

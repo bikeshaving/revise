@@ -1,5 +1,10 @@
 /**
- * What the server and its clients send each other over a WebSocket, as JSON.
+ * What the server and its clients send each other over a WebSocket.
+ *
+ * Edits travel as binary frames: each direction of a connection is one
+ * stream of the binary format in `@b9g/revise/format.js`, which starts afresh
+ * with each connection, so a keystroke takes a few bytes. Everything else is
+ * JSON, in text frames.
  *
  * The handshake: a client opens a connection and sends `hello`, and sends
  * nothing else until the server's `welcome`. Then each side sends edits as
@@ -8,21 +13,16 @@
  * client drops edits the server has confirmed and treats the silence of a
  * connection which has stopped replying as a lost connection.
  */
-import type {
-	EditId,
-	StateMessage,
-	StateSnapshot,
-	StateVersion,
-} from "@b9g/revise/state.js";
+import type {EditId, StateSnapshot, StateVersion} from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 3;
+export const PROTOCOL = 4;
 
 /**
  * The first message on every connection is a hello. A new client sends no
  * id, and is given one with a snapshot to start from. A client which
  * reconnects, after any length of time, sends its id and what it has, and
- * is sent what it missed.
+ * is sent what it missed, as edits after the welcome.
  */
 export type ToServer =
 	{
@@ -32,9 +32,6 @@ export type ToServer =
 		version?: StateVersion;
 		reach?: EditId;
 	} |
-
-	/** An edit made by the client: sent once, and again after a reconnect. */
-	{type: "edit"; message: StateMessage} |
 
 	/**
 	 * What the client has integrated, and the oldest edit its undo could
@@ -50,16 +47,10 @@ export type ToClient =
 
 		/** What the server has, so the client can resend what it lacks. */
 		version: StateVersion;
-
-		/** The edits the client missed. */
-		messages: StateMessage[];
 	} |
 
 	/** The client speaks another version of the protocol. */
 	{type: "refused"; reason: string} |
-
-	/** An edit from another client. */
-	{type: "edit"; message: StateMessage} |
 
 	/** What the server has integrated, in reply to a version. */
 	{type: "version"; version: StateVersion};
