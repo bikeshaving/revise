@@ -39,6 +39,8 @@ function plain(message: StateMessage): string {
 		parents: message.parents,
 		edit: message.edit,
 		revert: message.revert,
+		time: message.time,
+		author: message.author,
 	});
 }
 
@@ -130,16 +132,33 @@ test("sessions round trip, in any order and message by message", () => {
 test("arbitrary messages round trip", () => {
 	const sites = ["x", "", "y😀", "\uDC00z", "long-" + "q".repeat(200)];
 	const id = (): [number, string] => [
-		random() < 0.1 ? Number.MAX_SAFE_INTEGER - below(5) : below(50),
+		random() < 0.1 ? Number.MAX_SAFE_INTEGER - 1 - below(5) : 1 + below(50),
 		sites[below(sites.length)],
 	];
+	const authors = [undefined, "ann", "bo😀"];
 	for (let run = 0; run < 1000; run++) {
 		const messages: StateMessage[] = [];
 		for (let n = 1 + below(20); n > 0; n--) {
+			const parents = Array.from({length: below(4)}, id);
 			const message: StateMessage = {
-				id: id(),
-				parents: Array.from({length: below(4)}, id),
+				// The clock is one more than its parents'.
+				id: [
+					Math.max(0, ...parents.map(([clock]) => clock)) + 1,
+					sites[below(sites.length)],
+				],
+				parents,
 			};
+			if (random() < 0.3) {
+				message.time = random() < 0.5
+					? 1_700_000_000_000 + below(5) * 1000
+					: below(1000);
+			}
+
+			const author = authors[below(authors.length)];
+			if (author !== undefined) {
+				message.author = author;
+			}
+
 			if (random() < 0.3) {
 				message.revert = Array.from(
 					{length: below(5)},
@@ -271,6 +290,113 @@ test("a stream must start with the version", () => {
 		decodeMessages(new Uint8Array([2, 0x80, 0x61])), isFormatError);
 	Assert.throws(() => decodeMessages(new Uint8Array(0)), isFormatError);
 	Assert.equal(decodeMessages(new Uint8Array([1])), []);
+});
+
+function hex(bytes: Uint8Array): string {
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(" ");
+}
+
+function unhex(text: string): Uint8Array {
+	return Uint8Array.from(text.split(" "), (b) => parseInt(b, 16));
+}
+
+// Fixed encodings, which change only with a new version of the format.
+const VECTORS: Array<[name: string, messages: StateMessage[], bytes: string]> =
+	[
+		[
+			"typing, with an author and times",
+			[
+				{
+					id: [1, "ann"],
+					parents: [],
+					edit: [0, "", "h", 0],
+					time: 1_700_000_000_000,
+					author: "u1",
+				},
+				{
+					id: [2, "ann"],
+					parents: [[1, "ann"]],
+					edit: [1, "", "i", 1],
+					time: 1_700_000_000_000,
+					author: "u1",
+				},
+				{
+					id: [3, "ann"],
+					parents: [[2, "ann"]],
+					edit: [1, "i", "", 2],
+					time: 1_700_000_001_000,
+					author: "u1",
+				},
+			],
+			// AUTHOR ann=u1, TIME, a general edit, a keystroke, TIME +1000, an erase.
+			"01 61 08 00 03 61 6e 6e 02 75 31 60 06 80 d0 95 ff bc 31 " +
+			"00 01 00 01 00 00 01 68 00 80 69 60 02 a8 0f 40 69",
+		],
+		[
+			"two copies, with several changes, a lone surrogate, and reverts",
+			[
+				{id: [1, "ann"], parents: [], edit: [0, "", "hello", 0]},
+				{
+					id: [2, "bo"],
+					parents: [[1, "ann"]],
+					edit: [0, "h", "H", 4, "", "\uD83D", 5],
+				},
+				{id: [2, "ann"], parents: [[1, "ann"]], edit: [5, "", "!", 5]},
+				{id: [3, "bo"], parents: [[2, "ann"], [2, "bo"]], revert: [[2, "bo"]]},
+				{
+					id: [4, "ann"],
+					parents: [[3, "bo"]],
+					revert: [[1, "ann"], [2, "ann"]],
+				},
+			],
+			"01 00 00 03 61 6e 6e 00 01 00 00 05 68 65 6c 6c 6f 00 " +
+			"00 00 02 62 6f 01 01 00 00 02 00 01 68 01 48 02 00 03 ed a0 bd 01 " +
+			"1c 01 01 00 01 21 " +
+			"01 02 02 01 00 00 02 00 00 01 02 00 00 " +
+			"01 01 01 02 00 00 01 01 01 01",
+		],
+	];
+
+test("fixed encodings", () => {
+	for (const [name, messages, bytes] of VECTORS) {
+		Assert.is(hex(encodeMessages(messages)), bytes, name);
+		Assert.equal(
+			decodeMessages(unhex(bytes)).map(plain),
+			messages.map(plain),
+			name,
+		);
+	}
+});
+
+test("clocks are one more than the parents'", () => {
+	Assert.throws(() =>
+		encodeMessages({id: [5, "a"], parents: [], edit: [0, "", "x", 0]}));
+	Assert.throws(() =>
+		encodeMessages({id: [3, "a"], parents: [[1, "b"]], edit: [0]}));
+	// The decoder works the clock out, so no stream can say otherwise.
+	const [message] = decodeMessages(
+		encodeMessages({id: [8, "a"], parents: [[7, "b"], [2, "a"]], edit: [0]}),
+	);
+	Assert.equal(message.id, [8, "a"]);
+});
+
+test("records of unknown kinds are skipped", () => {
+	const bytes = encodeMessages({
+		id: [1, "a"],
+		parents: [],
+		edit: [0, "", "x", 0],
+	});
+	// A record of kind 31 with three bytes, before the message.
+	const extended = new Uint8Array([1, 0x7f, 3, 9, 9, 9, ...bytes.subarray(1)]);
+	Assert.equal(
+		decodeMessages(extended).map(plain),
+		decodeMessages(bytes).map(plain),
+	);
+	// A known record must be whole.
+	Assert.throws(() =>
+		decodeMessages(
+			new Uint8Array([1, 0x60, 2, 0x80, 0x01, 0x80]),
+		), isFormatError);
 });
 
 test.run();

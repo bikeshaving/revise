@@ -204,7 +204,11 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 A `StateMessage` is `{id, parents, edit}`: the id of the edit, the ids of
 the latest edits its author had seen, and the parts of a plain `Edit`. A
 revert is `{id, parents, revert}`, with the ids of the edits it reverts. Both
-are safe to send as JSON.
+are safe to send as JSON. An id is `[clock, copy]`, and a message's clock is
+always one more than the highest of its parents', or 1 with none; `receive`
+throws for a message which breaks this. A message may also carry `time` and
+`author`, for a history of who did what when: copies pass them on without
+checking or keeping them.
 
 **Trimming and joining.** A state keeps a log of edits so that it can place
 edits which arrive late, and undo old ones. Once no message still to come
@@ -267,8 +271,10 @@ A compact binary format for messages. A stream is a version byte and then
 messages, each encoded against the ones before it: a keystroke which
 follows the same copy's last keystroke takes one byte and its text, so
 typing comes to two or three bytes a keystroke, where JSON takes about
-seventy. Text is WTF-8, so any string survives, and the encoding is
-canonical, so the bytes of a message can be hashed or signed.
+seventy. Text is WTF-8, so any string survives. Clocks are never written,
+since the parents determine them, and a message alone has exactly one
+encoding, which can be hashed or signed. Time and author are written only
+when they change. [docs/format.md](docs/format.md) specifies the format.
 
 Because each message depends on the ones before it, a stream must be read
 whole and in order, as over a WebSocket or from a file which is only

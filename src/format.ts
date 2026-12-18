@@ -1,66 +1,20 @@
 /**
- * A compact binary format for streams of messages.
+ * A compact binary format for streams of messages, specified in
+ * docs/format.md.
  *
- * A stream is a version byte, then messages, each self-delimiting, so a stream
- * can be written and read a message at a time, and appended to. Each message
+ * A stream is a version byte, then items, each self-delimiting, so a stream
+ * can be written and read an item at a time, and appended to. Each message
  * is encoded against what the stream has said before it, which predicts most
  * of it: a keystroke which follows the same copy's last keystroke takes one
  * byte and its text. Typing comes to two or three bytes a keystroke, where
  * JSON takes about seventy.
  *
- * Because each message depends on those before it, a stream must be read
- * whole and in order, as over a WebSocket or from a file. Messages which
- * may arrive in any order should each be a stream of their own.
- *
- * Text is WTF-8, which is UTF-8 able to hold a lone surrogate, so any string
- * survives. Positions and lengths count UTF-16 code units, as Edit does.
- *
- * The encoding is canonical: a message in a given stream has exactly one
- * encoding, so the bytes can be hashed or signed.
- *
- * ## Layout
- *
- * A `uint` is LEB128 (seven bits a byte, low first) of at most eight bytes,
- * and at most 2^53 - 1. An `int` is a first byte of a continuation bit, a
- * sign bit, and the low six bits of the magnitude, then the rest of the
- * magnitude as a uint if the continuation bit is set. A `text` is its length
- * in bytes as a uint, then the bytes.
- *
- * The context is a table of the copies the stream has named, in order, with
- * the clock of each copy's last message and, after its last edit, the caret
- * (just after its last change) and the length of the document. It also holds
- * the copy of the previous message.
- *
- * Each message starts with a header byte:
- *
- * - `1nnnnnnn`: the next keystroke. n + 1 bytes of text, inserted at the
- *   caret, by the copy of the previous message, with its next clock, whose
- *   parent is its last message, with the length it had.
- * - `010nnnnn`: the same, deleting n + 1 bytes of text just before the caret.
- * - `011xxxxx`: reserved.
- * - `00ffffff`: anything else, with the flags below.
- *
- * Then, for anything else:
- *
- * 1. Unless SITE, the copy: a uint k, which is the k-th copy in the table,
- *    or 0 followed by a text naming a new copy.
- * 2. Unless TICK, the clock: for a new copy a uint, else an int from the
- *    copy's last clock.
- * 3. Unless OWN, the parents, as ids (below).
- * 4. For a revert, the ids it reverts. For an edit, the number of changes as
- *    a uint, and for each change its position, then the text it deletes and
- *    the text it inserts. The first position is omitted with AT, else is an
- *    int from the caret if there is one, else a uint. Each later position is
- *    a uint: how far past the end of the previous deletion, less one. Then,
- *    unless LENGTH, the length of the document: an int from the copy's last
- *    length if there is one, else a uint past the end of the last deletion.
- *
- * A list of ids is a uint count of runs, then for each run the copy (as
- * above), how far the run starts below the message's clock as an int, and
- * the number of ids in the run, less one, as a uint. A run is consecutive
- * clocks from one copy.
+ * Because each item depends on those before it, a stream must be read whole
+ * and in order, as over a WebSocket or from a file. Messages which may
+ * arrive in any order should each be a stream of their own.
  */
 import {Edit} from "./edit.js";
+import {checkClock} from "./merge.js";
 import type {EditId, StateMessage} from "./merge.js";
 
 /** The version byte which starts every stream. */
@@ -79,24 +33,31 @@ const _started = Symbol.for("MessageEncoder._started");
 const _pending = Symbol.for("MessageDecoder._pending");
 const _failed = Symbol.for("MessageDecoder._failed");
 
-/** Thrown inside the decoder when a message runs past the bytes it has. */
+/** Thrown inside the decoder when an item runs past the bytes it has. */
 const TRUNCATED = new FormatError("Truncated");
 
-// Header bits.
+// Header bytes: 1nnnnnnn, 010nnnnn, 011kkkkk and 00ffffff.
 const TYPED = 0x80;
 const ERASED = 0x40;
-const RESERVED = 0x60;
+const RECORD = 0x60;
+const KIND = 0xe0;
+
+// Flags of a general message.
 const REVERT = 0x01;
 // The same copy as the previous message.
 const SITE = 0x02;
-// The clock is one more than the copy's last.
-const TICK = 0x04;
 // The only parent is the copy's last message.
-const OWN = 0x08;
+const OWN = 0x04;
 // The first change is at the copy's caret.
-const AT = 0x10;
+const AT = 0x08;
 // The length is the copy's last length.
-const LENGTH = 0x20;
+const LENGTH = 0x10;
+// Must be clear.
+const SPARE = 0x20;
+
+// Kinds of record.
+const TIME = 0;
+const AUTHOR = 1;
 
 const MAX_TYPED = 0x80;
 const MAX_ERASED = 0x20;
@@ -104,9 +65,17 @@ const MAX_ERASED = 0x20;
 /** What a stream has said about one copy. */
 interface Copy {
 	index: number;
+
+	/** The clock of the copy's last message, or 0. */
 	clock: number;
+
+	/** The highest clock of the copy's edits which the stream has named. */
+	named: number;
+
+	/** After the copy's last edit, the caret and the document's length. */
 	caret: number | undefined;
 	length: number | undefined;
+	author: string | undefined;
 }
 
 /** What a stream has said so far, which predicts what comes next. */
@@ -114,19 +83,23 @@ class Context {
 	copies: Map<string, Copy>;
 	names: string[];
 	previous: string | undefined;
+	time: number | undefined;
 
 	constructor() {
 		this.copies = new Map();
 		this.names = [];
 		this.previous = undefined;
+		this.time = undefined;
 	}
 
 	add(site: string): Copy {
 		const copy: Copy = {
 			index: this.names.length,
 			clock: 0,
+			named: 0,
 			caret: undefined,
 			length: undefined,
+			author: undefined,
 		};
 		this.copies.set(site, copy);
 		this.names.push(site);
@@ -140,11 +113,25 @@ class Context {
 		}
 	}
 
-	/** Takes in a message, once it is encoded or decoded. */
+	name([clock, site]: EditId): void {
+		const copy = this.copies.get(site)!;
+		copy.named = Math.max(copy.named, clock);
+	}
+
+	/** Takes in a message, once it is encoded or decoded whole. */
 	record(message: StateMessage): void {
 		const [clock, site] = message.id;
 		const copy = this.copies.get(site)!;
 		copy.clock = clock;
+		this.name(message.id);
+		for (const id of message.parents) {
+			this.name(id);
+		}
+
+		for (const id of message.revert ?? []) {
+			this.name(id);
+		}
+
 		const parts = message.edit;
 		if (parts) {
 			let shift = 0;
@@ -162,6 +149,22 @@ class Context {
 		}
 
 		this.previous = site;
+	}
+
+	/** Copies what can change, to put back if encoding fails. */
+	save(): () => void {
+		const count = this.names.length;
+		const copies = Array.from(this.copies.values(), (copy) => ({...copy}));
+		const {previous, time} = this;
+		return () => {
+			this.truncate(count);
+			for (const copy of copies) {
+				Object.assign(this.copies.get(this.names[copy.index])!, copy);
+			}
+
+			this.previous = previous;
+			this.time = time;
+		};
 	}
 }
 
@@ -415,8 +418,7 @@ function writeCopy(w: Writer, context: Context, site: string): void {
 	}
 }
 
-/** Reads a copy, and whether this names it for the first time. */
-function readCopy(r: Reader, context: Context): [string, boolean] {
+function readCopy(r: Reader, context: Context): string {
 	const k = r.uint();
 	if (k === 0) {
 		const site = r.text();
@@ -425,20 +427,25 @@ function readCopy(r: Reader, context: Context): [string, boolean] {
 		}
 
 		context.add(site);
-		return [site, true];
+		return site;
 	} else if (k > context.names.length) {
 		throw new FormatError("No such copy");
 	}
 
-	return [context.names[k - 1], false];
+	return context.names[k - 1];
 }
 
-function writeIds(
-	w: Writer,
-	context: Context,
-	clock: number,
-	ids: EditId[],
-): void {
+function checkIds(ids: EditId[]): void {
+	for (const [clock, site] of ids) {
+		if (!Number.isSafeInteger(clock) || clock < 1 || typeof site !== "string") {
+			throw new TypeError(`Bad id: ${JSON.stringify([clock, site])}`);
+		}
+	}
+}
+
+// Ids are runs of consecutive clocks from one copy, each starting from the
+// highest clock of that copy the stream had named before the message.
+function writeIds(w: Writer, context: Context, ids: EditId[]): void {
 	const runs: Array<[start: EditId, count: number]> = [];
 	for (const id of ids) {
 		const last = runs[runs.length - 1];
@@ -452,18 +459,18 @@ function writeIds(
 	w.uint(runs.length);
 	for (const [[start, site], count] of runs) {
 		writeCopy(w, context, site);
-		w.int(clock - start);
+		w.int(context.copies.get(site)!.named - start);
 		w.uint(count - 1);
 	}
 }
 
-function readIds(r: Reader, context: Context, clock: number): EditId[] {
+function readIds(r: Reader, context: Context): EditId[] {
 	const ids: EditId[] = [];
 	for (let runs = r.uint(); runs > 0; runs--) {
-		const [site] = readCopy(r, context);
-		const start = clock - r.int();
+		const site = readCopy(r, context);
+		const start = context.copies.get(site)!.named - r.int();
 		const count = r.uint() + 1;
-		if (start < 0 || !Number.isSafeInteger(start + count - 1)) {
+		if (start < 1 || !Number.isSafeInteger(start + count - 1)) {
 			throw new FormatError("Bad id");
 		}
 
@@ -475,6 +482,12 @@ function readIds(r: Reader, context: Context, clock: number): EditId[] {
 	return ids;
 }
 
+function writeRecord(w: Writer, kind: number, payload: Writer): void {
+	w.byte(RECORD | kind);
+	w.uint(payload.size);
+	w.bytes(payload.buffer.subarray(0, payload.size));
+}
+
 function isOnly(ids: EditId[], clock: number, site: string): boolean {
 	return ids.length === 1 && ids[0][0] === clock && ids[0][1] === site;
 }
@@ -484,21 +497,55 @@ function writeMessage(
 	context: Context,
 	message: StateMessage,
 ): void {
-	const {id: [clock, site], parents, edit: parts, revert} = message;
+	const {id: [, site], parents, edit: parts, revert, time, author} = message;
 	if (revert ? parts : !parts) {
 		throw new TypeError("A message has either an edit or a revert");
 	} else if (parts) {
 		// Throws for parts which are not an edit.
 		new Edit(parts);
+	} else {
+		checkIds(revert!);
+	}
+
+	checkIds([message.id, ...parents]);
+	checkClock(message);
+	if (time !== undefined && (!Number.isSafeInteger(time) || time < 0)) {
+		throw new TypeError(`Bad time: ${time}`);
+	} else if (author !== undefined && typeof author !== "string") {
+		throw new TypeError(`Bad author: ${author}`);
+	}
+
+	// Records, for what the stream has not said yet.
+	if (author !== context.copies.get(site)?.author) {
+		const payload = new Writer();
+		writeCopy(payload, context, site);
+		if (author !== undefined) {
+			payload.text(author);
+		}
+
+		writeRecord(w, AUTHOR, payload);
+		context.copies.get(site)!.author = author;
+	}
+
+	if (time !== context.time) {
+		const payload = new Writer();
+		if (time !== undefined) {
+			if (context.time === undefined) {
+				payload.uint(time);
+			} else {
+				payload.int(time - context.time);
+			}
+		}
+
+		writeRecord(w, TIME, payload);
+		context.time = time;
 	}
 
 	const copy = context.copies.get(site);
 	const same = context.previous === site;
-	const tick = !!copy && clock === copy.clock + 1;
-	const own = !!copy && isOnly(parents, copy.clock, site);
+	const own = !!copy && copy.clock > 0 && isOnly(parents, copy.clock, site);
 	if (
 		same &&
-		tick &&
 		own &&
 		parts &&
 		parts.length === 4 &&
@@ -527,11 +574,7 @@ function writeMessage(
 		}
 	}
 
-	let header =
-		(revert ? REVERT : 0) |
-		(same ? SITE : 0) |
-		(tick ? TICK : 0) |
-		(own ? OWN : 0);
+	let header = (revert ? REVERT : 0) | (same ? SITE : 0) | (own ? OWN : 0);
 	if (parts) {
 		if (parts.length > 1 && copy?.caret === parts[0]) {
 			header |= AT;
@@ -547,20 +590,12 @@ function writeMessage(
 		writeCopy(w, context, site);
 	}
 
-	if (!tick) {
-		if (copy) {
-			w.int(clock - copy.clock);
-		} else {
-			w.uint(clock);
-		}
-	}
-
 	if (!own) {
-		writeIds(w, context, clock, parents);
+		writeIds(w, context, parents);
 	}
 
 	if (revert) {
-		writeIds(w, context, clock, revert);
+		writeIds(w, context, revert);
 	} else {
 		w.uint((parts!.length - 1) / 3);
 		let end = 0;
@@ -595,12 +630,62 @@ function writeMessage(
 	context.record(message);
 }
 
-function readMessage(r: Reader, context: Context): StateMessage {
+/** Reads a record, which says something about the messages after it. */
+function readRecord(r: Reader, context: Context, kind: number): void {
+	const payload = new Reader(r.take(r.uint()));
+	try {
+		switch (kind) {
+			case TIME: {
+				let time: number | undefined;
+				if (!payload.done) {
+					time = context.time === undefined
+						? payload.uint()
+						: context.time + payload.int();
+					if (time < 0) {
+						throw new FormatError("Bad time");
+					}
+				}
+
+				if (!payload.done) {
+					throw new FormatError("Bad record");
+				}
+
+				context.time = time;
+				break;
+			}
+
+			case AUTHOR: {
+				const site = readCopy(payload, context);
+				const author = payload.done ? undefined : payload.text();
+				if (!payload.done) {
+					throw new FormatError("Bad record");
+				}
+
+				context.copies.get(site)!.author = author;
+				break;
+			}
+
+			// Records of other kinds, from later versions, are skipped.
+		}
+	} catch (err) {
+		// A record has all its bytes, so one which runs out is malformed.
+		throw err === TRUNCATED ? new FormatError("Bad record") : err;
+	}
+}
+
+/** Reads a message, or a record, for which it returns undefined. */
+function readItem(r: Reader, context: Context): StateMessage | undefined {
 	const header = r.byte();
-	if (header & TYPED || (header & RESERVED) === ERASED) {
+	let message: StateMessage;
+	if (header & TYPED || (header & KIND) === ERASED) {
 		const site = context.previous;
 		const copy = site === undefined ? undefined : context.copies.get(site)!;
-		if (!copy || copy.caret === undefined || copy.length === undefined) {
+		if (
+			!copy ||
+			copy.clock === 0 ||
+			copy.caret === undefined ||
+			copy.length === undefined
+		) {
 			throw new FormatError("No keystroke to follow");
 		}
 
@@ -610,24 +695,43 @@ function readMessage(r: Reader, context: Context): StateMessage {
 			? [copy.caret, "", text, copy.length]
 			: [copy.caret - text.length, text, "", copy.length];
 		checkEdit(parts);
-		const message: StateMessage = {
+		message = {
 			id: [copy.clock + 1, site!],
 			parents: [[copy.clock, site!]],
 			edit: parts,
 		};
-		context.record(message);
-		return message;
-	} else if ((header & RESERVED) === RESERVED) {
-		throw new FormatError("Reserved header");
+	} else if ((header & KIND) === RECORD) {
+		readRecord(r, context, header & 0x1f);
+		return undefined;
+	} else {
+		message = readGeneral(r, context, header);
 	}
 
+	const site = message.id[1];
+	if (context.time !== undefined) {
+		message.time = context.time;
+	}
+
+	const author = context.copies.get(site)!.author;
+	if (author !== undefined) {
+		message.author = author;
+	}
+
+	context.record(message);
+	return message;
+}
+
+function readGeneral(
+	r: Reader,
+	context: Context,
+	header: number,
+): StateMessage {
 	const isRevert = !!(header & REVERT);
-	if (isRevert && header & (AT | LENGTH)) {
+	if (header & SPARE || (isRevert && header & (AT | LENGTH))) {
 		throw new FormatError("Bad header");
 	}
 
 	let site: string;
-	let fresh = false;
 	if (header & SITE) {
 		if (context.previous === undefined) {
 			throw new FormatError("No previous copy");
@@ -635,58 +739,59 @@ function readMessage(r: Reader, context: Context): StateMessage {
 
 		site = context.previous;
 	} else {
-		[site, fresh] = readCopy(r, context);
+		site = readCopy(r, context);
 	}
 
 	const copy = context.copies.get(site)!;
-	if (fresh && header & (TICK | OWN)) {
-		throw new FormatError("Bad header");
-	}
-
-	const clock = header & TICK
-		? copy.clock + 1
-		: fresh ? r.uint() : copy.clock + r.int();
-	if (!Number.isSafeInteger(clock) || clock < 0) {
-		throw new FormatError("Bad clock");
+	if (header & OWN && copy.clock === 0) {
+		throw new FormatError("No last message");
 	}
 
 	const parents: EditId[] = header & OWN
 		? [[copy.clock, site]]
-		: readIds(r, context, clock);
-	const message: StateMessage = {id: [clock, site], parents};
-	if (isRevert) {
-		message.revert = readIds(r, context, clock);
-	} else {
-		const parts: Array<string | number> = [];
-		const count = r.uint();
-		if (header & AT && (count === 0 || copy.caret === undefined)) {
-			throw new FormatError("Bad header");
-		} else if (header & LENGTH && copy.length === undefined) {
-			throw new FormatError("Bad header");
-		}
-
-		let end = 0;
-		for (let i = 0; i < count; i++) {
-			const position = i > 0
-				? end + 1 + r.uint()
-				: header & AT
-? copy.caret!
-				: copy.caret === undefined ? r.uint() : copy.caret + r.int();
-			const deleted = r.text();
-			parts.push(position, deleted, r.text());
-			end = position + deleted.length;
-		}
-
-		parts.push(
-			header & LENGTH
-				? copy.length!
-				: copy.length === undefined ? end + r.uint() : copy.length + r.int(),
-		);
-		checkEdit(parts);
-		message.edit = parts;
+		: readIds(r, context);
+	let clock = 1;
+	for (const [parent] of parents) {
+		clock = Math.max(clock, parent + 1);
 	}
 
-	context.record(message);
+	if (!Number.isSafeInteger(clock)) {
+		throw new FormatError("Bad clock");
+	}
+
+	const message: StateMessage = {id: [clock, site], parents};
+	if (isRevert) {
+		message.revert = readIds(r, context);
+		return message;
+	}
+
+	const parts: Array<string | number> = [];
+	const count = r.uint();
+	if (header & AT && (count === 0 || copy.caret === undefined)) {
+		throw new FormatError("Bad header");
+	} else if (header & LENGTH && copy.length === undefined) {
+		throw new FormatError("Bad header");
+	}
+
+	let end = 0;
+	for (let i = 0; i < count; i++) {
+		const position = i > 0
+			? end + 1 + r.uint()
+			: header & AT
+				? copy.caret!
+				: copy.caret === undefined ? r.uint() : copy.caret + r.int();
+		const deleted = r.text();
+		parts.push(position, deleted, r.text());
+		end = position + deleted.length;
+	}
+
+	parts.push(
+		header & LENGTH
+			? copy.length!
+			: copy.length === undefined ? end + r.uint() : copy.length + r.int(),
+	);
+	checkEdit(parts);
+	message.edit = parts;
 	return message;
 }
 
@@ -712,9 +817,7 @@ export class MessageEncoder {
 	encode(messages: StateMessage | Iterable<StateMessage>): Uint8Array {
 		const w = new Writer();
 		const context = this[_context];
-		const count = context.names.length;
-		const saved = Array.from(context.copies.values(), (copy) => ({...copy}));
-		const previous = context.previous;
+		const restore = context.save();
 		try {
 			if (!this[_started]) {
 				w.byte(FORMAT_VERSION);
@@ -726,12 +829,7 @@ export class MessageEncoder {
 				writeMessage(w, context, message);
 			}
 		} catch (err) {
-			context.truncate(count);
-			for (const copy of saved) {
-				Object.assign(context.copies.get(context.names[copy.index])!, copy);
-			}
-
-			context.previous = previous;
+			restore();
 			throw err;
 		}
 
@@ -741,7 +839,7 @@ export class MessageEncoder {
 }
 
 /**
- * Decodes a stream, in pieces of any size: a message split between pieces is
+ * Decodes a stream, in pieces of any size: an item split between pieces is
  * kept until the rest arrives. Use one decoder for each stream.
  */
 export class MessageDecoder {
@@ -757,7 +855,7 @@ export class MessageDecoder {
 		this[_failed] = false;
 	}
 
-	/** How many bytes the decoder holds of a message it has not finished. */
+	/** How many bytes the decoder holds of an item it has not finished. */
 	get buffered(): number {
 		return this[_pending].length;
 	}
@@ -796,15 +894,18 @@ export class MessageDecoder {
 			const at = r.at;
 			const count = context.names.length;
 			try {
-				messages.push(readMessage(r, context));
+				const message = readItem(r, context);
+				if (message) {
+					messages.push(message);
+				}
 			} catch (err) {
 				if (err !== TRUNCATED) {
 					this[_failed] = true;
 					throw err;
 				}
 
-				// The rest of the message is still to come. Only naming a copy
-				// changes the context before a message is read whole.
+				// The rest of the item is still to come. Only naming a copy
+				// changes the context before an item is read whole.
 				context.truncate(count);
 				r.at = at;
 				break;

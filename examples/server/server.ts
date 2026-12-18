@@ -125,32 +125,35 @@ setInterval(() => {
 }, Math.min(GRACE, 10_000));
 
 function onEdits(socket: Socket, bytes: Uint8Array): void {
+	// The history says when the server had each edit, to the second, which
+	// the format writes only when it changes.
+	const time = Math.floor(Date.now() / 1000) * 1000;
 	const fresh: StateMessage[] = [];
-	for (const message of socket.data.decoder.decode(bytes)) {
-		const key = keyOf(message);
-		// A client resends edits after reconnecting, in case they were lost.
-		if (!inHistory.has(key)) {
-			history.push(message);
-			inHistory.add(key);
-			fresh.push(message);
+	try {
+		for (const message of socket.data.decoder.decode(bytes)) {
+			const key = keyOf(message);
+			// A client resends edits after reconnecting, in case they were lost.
+			if (!inHistory.has(key)) {
+				const stamped = {...message, time};
+				// Throws for a message no copy would make, before it is kept.
+				state.receive(stamped);
+				history.push(stamped);
+				inHistory.add(key);
+				fresh.push(stamped);
+			}
 		}
-	}
+	} finally {
+		// Whatever was kept before a bad message is saved and passed on.
+		if (fresh.length) {
+			if (DATA) {
+				appendFileSync(DATA, file.encode(fresh));
+			}
 
-	if (!fresh.length) {
-		return;
-	}
-
-	if (DATA) {
-		appendFileSync(DATA, file.encode(fresh));
-	}
-
-	for (const message of fresh) {
-		state.receive(message);
-	}
-
-	for (const other of sockets) {
-		if (other !== socket && other.data.id) {
-			sendMessages(other, fresh);
+			for (const other of sockets) {
+				if (other !== socket && other.data.id) {
+					sendMessages(other, fresh);
+				}
+			}
 		}
 	}
 }

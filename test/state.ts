@@ -900,4 +900,23 @@ collabTest("a saved copy resumes among the others", () => {
 	Assert.is(b.value, ">hello world!");
 });
 
+collabTest(
+	"a message whose clock does not follow its parents is refused",
+	() => {
+		const state = new EditableState({value: "", id: "a"});
+		// A clock this high would leave every copy which took it no clocks to use.
+		Assert.throws(() =>
+			state.receive({
+				id: [Number.MAX_SAFE_INTEGER - 1, "b"],
+				parents: [],
+				edit: [0, "", "x", 0],
+			}));
+		Assert.is(state.value, "");
+		Assert.ok(
+			state.receive({id: [1, "b"], parents: [], edit: [0, "", "x", 0]}),
+		);
+		Assert.is(state.value, "x");
+	},
+);
+
 collabTest.run();
