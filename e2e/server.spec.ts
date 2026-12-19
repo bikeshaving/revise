@@ -6,6 +6,8 @@ import {join} from "node:path";
 import {expect, test} from "@playwright/test";
 import type {Browser, Page} from "@playwright/test";
 
+import {verifyHistory} from "../src/provenance.ts";
+
 const port = (Number(process.env.PORT) || 3456) + 1;
 const url = `http://localhost:${port}/`;
 
@@ -202,6 +204,29 @@ test.describe("Collaboration server", () => {
 			timeout: 15_000,
 		});
 		expect(await converged([a, b], ["inflight "])).toMatch(/^inflight /);
+	});
+
+	test("the history is signed, and says how its text arrived", async ({
+		browser,
+	}) => {
+		const a = await client(browser);
+		await typeAt(a, 0, "typed ");
+		const key = (await (await a.request.get(url + "key")).json()).key;
+		// The server signs a checkpoint every second.
+		await expect
+			.poll(
+				async () => {
+					const bytes = await (await a.request.get(url + "history")).body();
+					const {messages, checkpoints, covered} = await verifyHistory(bytes);
+					const signed = checkpoints.every((checkpoint) =>
+						Buffer.from(checkpoint.key).toString("hex") === key);
+					const typed = messages.filter((message) =>
+						message.source === "type" && message.time !== undefined);
+					return signed && covered === messages.length && typed.length >= 6;
+				},
+				{timeout: 10_000},
+			)
+			.toBe(true);
 	});
 
 	test("a frozen connection is noticed and replaced", async ({browser}) => {

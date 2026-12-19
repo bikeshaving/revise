@@ -132,6 +132,17 @@ export interface EditableStateOptions {
 	/** Called with the message for each local edit, to send to other copies. */
 	send?: (message: StateMessage) => void;
 
+	/** Who is editing, such as a user's id, given as `author` on each message. */
+	author?: string;
+
+	/**
+	 * A clock in milliseconds, such as `Date.now`, which stamps each message
+	 * with the `time` it was made. Off unless given: the timing of keystrokes
+	 * says a good deal about who is typing, which is the point of keeping it
+	 * as evidence of how a document was written, but is not for every app.
+	 */
+	now?: () => number;
+
 	/**
 	 * Joins a document already being edited, from another copy's
 	 * `snapshot()`, instead of starting from `value`.
@@ -206,7 +217,8 @@ export class EditableState {
 	declare [_keyer]: Keyer;
 	declare [_selection]: SelectionRange | undefined;
 	declare [_source]: string | null;
-	declare [_send]: ((message: StateMessage) => void) | undefined;
+	declare [_send]:
+		((message: StateMessage, source?: string) => void) | undefined;
 
 	/**
 	 * Counts the changes to the value from outside the history: remote edits,
@@ -255,7 +267,25 @@ export class EditableState {
 		this[_keyer] = new Keyer();
 		this[_selection] = undefined;
 		this[_source] = null;
-		this[_send] = options?.send;
+		const send = options?.send;
+		const author = options?.author;
+		const now = options?.now;
+		this[_send] =
+			send && ((message, source) => {
+				if (author !== undefined) {
+					message.author = author;
+				}
+
+				if (source !== undefined) {
+					message.source = source;
+				}
+
+				if (now) {
+					message.time = Math.floor(now());
+				}
+
+				send(message);
+			});
 		this[_foreign] = 0;
 		this[_generation] = 0;
 		this[_canRevertCache] = {generation: -1, results: new Map()};
@@ -345,7 +375,7 @@ export class EditableState {
 		if (edit.parts.length > 1) {
 			message = addEdit(this[_log], edit);
 			if (this[_send]) {
-				this[_send](message);
+				this[_send](message, source);
 			}
 		}
 

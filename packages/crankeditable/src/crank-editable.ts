@@ -22,6 +22,36 @@ export interface EditableProps {
 /** @deprecated Use `Editable` instead. */
 export type CrankEditableProps = EditableProps;
 
+/**
+ * How an edit came about, from the input type of the `beforeinput` event
+ * which caused it: "type" for typing and deleting, "paste", "drop", "cut",
+ * "compose" for an input method, "replace" for autocorrect and spelling
+ * suggestions, or the input type itself for anything else.
+ */
+export function sourceOfInput(inputType: string): string {
+	switch (inputType) {
+		case "insertFromPaste":
+		case "insertFromPasteAsQuotation":
+		case "insertFromYank":
+			return "paste";
+		case "insertFromDrop":
+		case "deleteByDrag":
+			return "drop";
+		case "deleteByCut":
+			return "cut";
+		case "insertCompositionText":
+		case "deleteCompositionText":
+		case "insertFromComposition":
+			return "compose";
+		case "insertReplacementText":
+			return "replace";
+	}
+
+	return inputType.startsWith("insert") || inputType.startsWith("delete")
+		? "type"
+		: inputType;
+}
+
 export function *Editable(this: Context<EditableProps>, {
 	state,
 	children,
@@ -35,6 +65,8 @@ export function *Editable(this: Context<EditableProps>, {
 	let pendingSelection: SelectionRange | undefined;
 	let historySelection: SelectionRange | undefined;
 	let area: ContentAreaElement | undefined;
+	// How the next edit comes about, from the beforeinput before it.
+	let input: string | undefined;
 	// connectedCallback calls validate() with source=null before this.after()
 	// can call el.source("render"). Skip that initial contentchange.
 	let initial = true;
@@ -64,7 +96,8 @@ export function *Editable(this: Context<EditableProps>, {
 		pendingSelection = target.getSelectionRange();
 
 		ev.preventDefault();
-		state.applyEdit(edit);
+		state.applyEdit(edit, input === undefined ? undefined : {source: input});
+		input = undefined;
 		lastEditSelection = pendingSelection;
 		dispatchStateChange();
 	});
@@ -80,9 +113,11 @@ export function *Editable(this: Context<EditableProps>, {
 	// beforeinput: intercept browser undo/redo
 	this.addEventListener("beforeinput", (ev: Event) => {
 		const {inputType} = ev as InputEvent;
+		input = sourceOfInput(inputType);
 		switch (inputType) {
 			case "historyUndo": {
 				ev.preventDefault();
+				input = undefined;
 				if (state.undo()) {
 					historySelection = lastEditSelection = state.selection;
 					dispatchStateChange();
@@ -91,6 +126,7 @@ export function *Editable(this: Context<EditableProps>, {
 			}
 			case "historyRedo": {
 				ev.preventDefault();
+				input = undefined;
 				if (state.redo()) {
 					historySelection = lastEditSelection = state.selection;
 					dispatchStateChange();

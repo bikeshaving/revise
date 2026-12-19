@@ -21,6 +21,7 @@ export default defineConfig({
 				PORT: String(serverPort),
 				NODE_PATH: "website/node_modules",
 				GRACE: "4000",
+				CHECKPOINT: "1000",
 			},
 			// A fresh server for each run: the tests expect its starting text.
 			reuseExistingServer: false,

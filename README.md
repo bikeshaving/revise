@@ -186,6 +186,11 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
 - `id: string` — A name for this copy which no other copy of the document
   uses. Pass it as an option, ideally one handed out by a server; otherwise
   one is generated. Every copy must start from the same `value`.
+- `author: string` and `now: () => number` — Options which stamp each
+  message this copy sends with its `author`, and with the `time` from
+  `now()`, such as `Date.now`. Both are off unless given. Keystroke timing
+  is good evidence of how a document was written, and also says a good deal
+  about who is typing.
 - `receive(message): boolean` — Apply an edit from another copy. Returns
   whether the value changed. The selection moves with the text around it
   instead of jumping to the remote change.
@@ -206,9 +211,11 @@ the latest edits its author had seen, and the parts of a plain `Edit`. A
 revert is `{id, parents, revert}`, with the ids of the edits it reverts. Both
 are safe to send as JSON. An id is `[clock, copy]`, and a message's clock is
 always one more than the highest of its parents', or 1 with none; `receive`
-throws for a message which breaks this. A message may also carry `time` and
-`author`, for a history of who did what when: copies pass them on without
-checking or keeping them.
+throws for a message which breaks this. A message may also carry `time`,
+`author` and `source`, for a history of who did what, when and how. The
+`source` is the one given to `applyEdit`: `Editable` gives `type`, `paste`,
+`drop`, `cut`, `compose` or `replace`, from the browser's input events.
+Copies pass these on without checking or keeping them.
 
 **Trimming and joining.** A state keeps a log of edits so that it can place
 edits which arrive late, and undo old ones. Once no message still to come
@@ -261,9 +268,11 @@ stay away too long.
 one document, with a client page: new clients join from a snapshot, clients
 which reconnect are sent what they missed and resend what they made
 offline, and the server trims its log and forgets clients which stay away
-too long. Edits travel, and are stored, in the binary format below. Run it
-with `npm run example:server` and open http://localhost:3000 in several
-windows.
+too long. Edits travel, and are stored, in the binary format below. The
+server keeps every edit for good, and signs checkpoints into the history
+(see `@b9g/revise/provenance.js`); `/history` downloads it, and
+`bun examples/server/verify.ts http://localhost:3000` checks it. Run it with
+`npm run example:server` and open http://localhost:3000 in several windows.
 
 ### `@b9g/revise/format.js`
 
@@ -312,4 +321,54 @@ socket.onmessage = (event) => {
   it cannot go on.
 - `encodeMessages(messages)` and `decodeMessages(bytes)` — A whole stream at
   once.
+- `encoder.encodeCheckpoint(checkpoint)` writes a checkpoint into a stream,
+  and `new MessageDecoder({onCheckpoint})` calls `onCheckpoint(checkpoint,
+  messagesBefore)` for each one it reads. Readers without it skip them.
+
+### `@b9g/revise/provenance.js`
+
+A document's history is evidence of how it was written: every edit, deleted
+text included, with when it was made and how (typed, pasted, autocorrected).
+Text that someone pasted or generated arrives in large chunks, all at once;
+text that someone wrote is typed, revised and reordered over hours. The
+times and sources come from the clients, so they are claims. Checkpoints
+add the server's word: every so often the server signs a hash chained
+through every message so far, with the time by its own clock. Afterwards,
+nobody can change, drop or reorder a message without breaking every later
+checkpoint. Nor can a session be passed off as having taken hours when the
+server had it all at once.
+
+A history is evidence, not proof. Someone can retype generated text by
+hand, so it raises the cost of passing such text off as written, without
+ruling it out.
+
+```js
+import {
+  generateCheckpointKeys,
+  HistoryChain,
+  verifyHistory,
+} from "@b9g/revise/provenance.js";
+
+// On the server: chain each message as the history keeps it.
+const keys = await generateCheckpointKeys();
+const chain = new HistoryChain(documentId);
+chain.add(message);
+const checkpoint = await chain.checkpoint(Date.now(), keys);
+file.write(encoder.encodeCheckpoint(checkpoint));
+
+// Anyone with the history: check every checkpoint against it.
+const {messages, checkpoints, covered} = await verifyHistory(bytes);
+```
+
+- `HistoryChain` — `add(messages)` appends to the history;
+  `checkpoint(time, keys)` signs it as it stands; `verify(checkpoint)`
+  throws unless a checkpoint is signed and matches the history so far.
+- `verifyHistory(bytes)` — Reads a stored history and checks each
+  checkpoint in it. It returns the messages, the checkpoints, how many
+  messages they cover, and a chain to carry on from. Which keys to trust is
+  up to you: each checkpoint carries the key that signed it.
+- `verifySignature(checkpoint)` checks a signature alone.
+
+Signatures are ECDSA on P-256 with SHA-256, which every WebCrypto supports.
+[docs/format.md](docs/format.md) gives the exact bytes.
 

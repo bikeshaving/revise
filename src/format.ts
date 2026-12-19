@@ -32,6 +32,8 @@ const _context = Symbol.for("MessageEncoder._context");
 const _started = Symbol.for("MessageEncoder._started");
 const _pending = Symbol.for("MessageDecoder._pending");
 const _failed = Symbol.for("MessageDecoder._failed");
+const _count = Symbol.for("MessageDecoder._count");
+const _onCheckpoint = Symbol.for("MessageDecoder._onCheckpoint");
 
 /** Thrown inside the decoder when an item runs past the bytes it has. */
 const TRUNCATED = new FormatError("Truncated");
@@ -58,6 +60,33 @@ const SPARE = 0x20;
 // Kinds of record.
 const TIME = 0;
 const AUTHOR = 1;
+// Reserved: 2 for padding, 3 for presence.
+const SOURCE = 4;
+const CHECKPOINT = 5;
+
+/**
+ * A server's word for what a history held at a time: the first `count`
+ * messages, which hash to `hash`, signed with `key`. See provenance.ts,
+ * which makes and checks them.
+ */
+export interface Checkpoint {
+	/** Which history: its document's id. */
+	document: string;
+
+	/** How many messages, from the start of the history, it covers. */
+	count: number;
+
+	/** When, by the server's clock, in milliseconds since 1970. */
+	time: number;
+
+	/** The hash of the history so far. */
+	hash: Uint8Array;
+
+	/** The public key which signed it. */
+	key: Uint8Array;
+
+	signature: Uint8Array;
+}
 
 const MAX_TYPED = 0x80;
 const MAX_ERASED = 0x20;
@@ -76,6 +105,7 @@ interface Copy {
 	caret: number | undefined;
 	length: number | undefined;
 	author: string | undefined;
+	source: string | undefined;
 }
 
 /** What a stream has said so far, which predicts what comes next. */
@@ -100,6 +130,7 @@ class Context {
 			caret: undefined,
 			length: undefined,
 			author: undefined,
+			source: undefined,
 		};
 		this.copies.set(site, copy);
 		this.names.push(site);
@@ -227,7 +258,11 @@ class Writer {
 	}
 
 	text(s: string): void {
-		const b = wtf8(s);
+		this.blob(wtf8(s));
+	}
+
+	/** Bytes, after their length. */
+	blob(b: Uint8Array): void {
 		this.uint(b.length);
 		this.bytes(b);
 	}
@@ -303,6 +338,10 @@ class Reader {
 
 	text(): string {
 		return unwtf8(this.take(this.uint()));
+	}
+
+	blob(): Uint8Array {
+		return this.take(this.uint()).slice();
 	}
 }
 
@@ -488,6 +527,35 @@ function writeRecord(w: Writer, kind: number, payload: Writer): void {
 	w.bytes(payload.buffer.subarray(0, payload.size));
 }
 
+/** A record of a copy and some text about it, or none. */
+function writeCopyText(
+	w: Writer,
+	context: Context,
+	kind: number,
+	site: string,
+	text: string | undefined,
+): void {
+	const payload = new Writer();
+	writeCopy(payload, context, site);
+	if (text !== undefined) {
+		payload.text(text);
+	}
+
+	writeRecord(w, kind, payload);
+}
+
+function writeCheckpoint(w: Writer, checkpoint: Checkpoint): void {
+	const {document, count, time, hash, key, signature} = checkpoint;
+	const payload = new Writer();
+	payload.text(document);
+	payload.uint(count);
+	payload.uint(time);
+	payload.blob(hash);
+	payload.blob(key);
+	payload.blob(signature);
+	writeRecord(w, CHECKPOINT, payload);
+}
+
 function isOnly(ids: EditId[], clock: number, site: string): boolean {
 	return ids.length === 1 && ids[0][0] === clock && ids[0][1] === site;
 }
@@ -497,7 +565,8 @@ function writeMessage(
 	context: Context,
 	message: StateMessage,
 ): void {
-	const {id: [, site], parents, edit: parts, revert, time, author} = message;
+	const {id: [, site], parents, edit: parts, revert, time, author, source} =
+		message;
 	if (revert ? parts : !parts) {
 		throw new TypeError("A message has either an edit or a revert");
 	} else if (parts) {
@@ -513,18 +582,19 @@ function writeMessage(
 		throw new TypeError(`Bad time: ${time}`);
 	} else if (author !== undefined && typeof author !== "string") {
 		throw new TypeError(`Bad author: ${author}`);
+	} else if (source !== undefined && typeof source !== "string") {
+		throw new TypeError(`Bad source: ${source}`);
 	}
 
 	// Records, for what the stream has not said yet.
 	if (author !== context.copies.get(site)?.author) {
-		const payload = new Writer();
-		writeCopy(payload, context, site);
-		if (author !== undefined) {
-			payload.text(author);
-		}
-
-		writeRecord(w, AUTHOR, payload);
+		writeCopyText(w, context, AUTHOR, site, author);
 		context.copies.get(site)!.author = author;
+	}
+
+	if (source !== context.copies.get(site)?.source) {
+		writeCopyText(w, context, SOURCE, site, source);
+		context.copies.get(site)!.source = source;
 	}
 
 	if (time !== context.time) {
@@ -630,8 +700,15 @@ function writeMessage(
 	context.record(message);
 }
 
-/** Reads a record, which says something about the messages after it. */
-function readRecord(r: Reader, context: Context, kind: number): void {
+/**
+ * Reads a record, which says something about the messages after it, and
+ * returns it if it is a checkpoint.
+ */
+function readRecord(
+	r: Reader,
+	context: Context,
+	kind: number,
+): Checkpoint | undefined {
 	const payload = new Reader(r.take(r.uint()));
 	try {
 		switch (kind) {
@@ -654,15 +731,32 @@ function readRecord(r: Reader, context: Context, kind: number): void {
 				break;
 			}
 
-			case AUTHOR: {
+			case AUTHOR:
+			case SOURCE: {
 				const site = readCopy(payload, context);
-				const author = payload.done ? undefined : payload.text();
+				const text = payload.done ? undefined : payload.text();
 				if (!payload.done) {
 					throw new FormatError("Bad record");
 				}
 
-				context.copies.get(site)!.author = author;
+				context.copies.get(site)![kind === AUTHOR ? "author" : "source"] = text;
 				break;
+			}
+
+			case CHECKPOINT: {
+				const checkpoint: Checkpoint = {
+					document: payload.text(),
+					count: payload.uint(),
+					time: payload.uint(),
+					hash: payload.blob(),
+					key: payload.blob(),
+					signature: payload.blob(),
+				};
+				if (!payload.done) {
+					throw new FormatError("Bad record");
+				}
+
+				return checkpoint;
 			}
 
 			// Records of other kinds, from later versions, are skipped.
@@ -671,10 +765,18 @@ function readRecord(r: Reader, context: Context, kind: number): void {
 		// A record has all its bytes, so one which runs out is malformed.
 		throw err === TRUNCATED ? new FormatError("Bad record") : err;
 	}
+
+	return undefined;
 }
 
-/** Reads a message, or a record, for which it returns undefined. */
-function readItem(r: Reader, context: Context): StateMessage | undefined {
+/**
+ * Reads a message, or a record, for which it returns the checkpoint if it is
+ * one, or else undefined.
+ */
+function readItem(
+	r: Reader,
+	context: Context,
+): StateMessage | Checkpoint | undefined {
 	const header = r.byte();
 	let message: StateMessage;
 	if (header & TYPED || (header & KIND) === ERASED) {
@@ -701,8 +803,7 @@ function readItem(r: Reader, context: Context): StateMessage | undefined {
 			edit: parts,
 		};
 	} else if ((header & KIND) === RECORD) {
-		readRecord(r, context, header & 0x1f);
-		return undefined;
+		return readRecord(r, context, header & 0x1f);
 	} else {
 		message = readGeneral(r, context, header);
 	}
@@ -712,9 +813,13 @@ function readItem(r: Reader, context: Context): StateMessage | undefined {
 		message.time = context.time;
 	}
 
-	const author = context.copies.get(site)!.author;
+	const {author, source} = context.copies.get(site)!;
 	if (author !== undefined) {
 		message.author = author;
+	}
+
+	if (source !== undefined) {
+		message.source = source;
 	}
 
 	context.record(message);
@@ -836,6 +941,29 @@ export class MessageEncoder {
 		this[_started] = true;
 		return w.buffer.slice(0, w.size);
 	}
+
+	/**
+	 * The bytes for a checkpoint, which follow those of the calls before. It
+	 * belongs after the messages it covers.
+	 */
+	encodeCheckpoint(checkpoint: Checkpoint): Uint8Array {
+		const w = new Writer();
+		if (!this[_started]) {
+			w.byte(FORMAT_VERSION);
+		}
+
+		writeCheckpoint(w, checkpoint);
+		this[_started] = true;
+		return w.buffer.slice(0, w.size);
+	}
+}
+
+export interface MessageDecoderOptions {
+	/**
+	 * Called with each checkpoint in the stream, and how many messages the
+	 * decoder had read before it.
+	 */
+	onCheckpoint?: (checkpoint: Checkpoint, messages: number) => void;
 }
 
 /**
@@ -847,12 +975,16 @@ export class MessageDecoder {
 	declare [_started]: boolean;
 	declare [_pending]: Uint8Array;
 	declare [_failed]: boolean;
+	declare [_count]: number;
+	declare [_onCheckpoint]: MessageDecoderOptions["onCheckpoint"];
 
-	constructor() {
+	constructor(options?: MessageDecoderOptions) {
 		this[_context] = new Context();
 		this[_started] = false;
 		this[_pending] = new Uint8Array(0);
 		this[_failed] = false;
+		this[_count] = 0;
+		this[_onCheckpoint] = options?.onCheckpoint;
 	}
 
 	/** How many bytes the decoder holds of an item it has not finished. */
@@ -894,9 +1026,12 @@ export class MessageDecoder {
 			const at = r.at;
 			const count = context.names.length;
 			try {
-				const message = readItem(r, context);
-				if (message) {
-					messages.push(message);
+				const item = readItem(r, context);
+				if (item && "signature" in item) {
+					this[_onCheckpoint]?.(item, this[_count]);
+				} else if (item) {
+					messages.push(item);
+					this[_count]++;
 				}
 			} catch (err) {
 				if (err !== TRUNCATED) {

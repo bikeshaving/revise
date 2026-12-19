@@ -919,4 +919,32 @@ collabTest(
 	},
 );
 
+collabTest("messages carry their author, source and time when asked", () => {
+	const sent: StateMessage[] = [];
+	const state = new EditableState({
+		id: "a",
+		author: "ann",
+		now: () => 1234.5,
+		send: (message) => sent.push(message),
+	});
+	state.applyEdit(new Edit([0, "", "hi", 0]), "paste");
+	state.applyEdit(new Edit([2, "", "!", 2]));
+	state.undo();
+	Assert.equal(sent.map(({author, source, time}) => ({author, source, time})), [
+		{author: "ann", source: "paste", time: 1234},
+		{author: "ann", source: undefined, time: 1234},
+		{author: "ann", source: undefined, time: 1234},
+	]);
+	// Without the options, a message carries only the source it was given.
+	const plain: StateMessage[] = [];
+	new EditableState({send: (message) => plain.push(message)})
+		.applyEdit(new Edit([0, "", "x", 0]), "type");
+	Assert.equal(Object.keys(plain[0]).sort(), [
+		"edit",
+		"id",
+		"parents",
+		"source",
+	]);
+});
+
 collabTest.run();

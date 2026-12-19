@@ -4,9 +4,10 @@
  *     npm run example:server
  *
  * and open http://localhost:3000 in several windows. Set DATA to a file path
- * to keep the document across restarts, PORT to change the port, and GRACE
- * to the number of milliseconds a client may stay away before the server
- * stops waiting for it when trimming.
+ * to keep the document across restarts, PORT to change the port, GRACE to
+ * the number of milliseconds a client may stay away before the server stops
+ * waiting for it when trimming, and CHECKPOINT to how often, in
+ * milliseconds, to sign the history.
  *
  * The server is a copy of the document like any other. It takes each
  * client's edits and passes them on to the other clients.
@@ -18,13 +19,32 @@
  * small. A client can come back after any length of time, with any edits
  * made offline: if it had not seen something the state has trimmed, the
  * server starts the state again from the history before taking its edits.
+ *
+ * The history is evidence of how the document was written: each edit, with
+ * when its author made it and how (typed, pasted and so on), as the clients
+ * say. Every so often the server signs a checkpoint of the history so far
+ * into it, with the time by its own clock, so that the history cannot be
+ * changed afterwards, and shows when the server had each part. GET /history
+ * downloads it, and /key gives the key which signs it; check a history with
+ * `bun examples/server/verify.ts`. The key is kept beside DATA, in DATA.key.
  */
-import {appendFileSync, existsSync, readFileSync, truncateSync} from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	readFileSync,
+	truncateSync,
+	writeFileSync,
+} from "node:fs";
 
 import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
 import {MessageDecoder, MessageEncoder} from "../../src/format.ts";
+import {
+	generateCheckpointKeys,
+	HistoryChain,
+	verifyHistory,
+} from "../../src/provenance.ts";
 import {EditableState} from "../../src/state.ts";
 import type {EditId, StateMessage, StateVersion} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
@@ -34,6 +54,7 @@ const START =
 	"Edit me in several windows.\nTake one offline, edit both, and bring it back.\n";
 const DATA = process.env.DATA;
 const GRACE = Number(process.env.GRACE) || 5 * 60 * 1000;
+const CHECKPOINT = Number(process.env.CHECKPOINT) || 30_000;
 
 /** Every edit the server has had, in the order it got them. */
 const history: StateMessage[] = [];
@@ -51,23 +72,119 @@ function rebuild(): EditableState {
 
 /** Encodes the history as the data file has it, to append to it. */
 const file = new MessageEncoder();
+
+/** The history as the data file has it, kept in memory too, to serve. */
+const stored: Uint8Array[] = [];
+
+function store(bytes: Uint8Array): void {
+	stored.push(bytes);
+	if (DATA) {
+		appendFileSync(DATA, bytes);
+	}
+}
+
+/** The hashes of the history in DATA, to carry on from. */
+let loaded: HistoryChain | undefined;
+
+/** How many messages the last checkpoint covers. */
+let checkpointed = 0;
 if (DATA && existsSync(DATA)) {
-	const bytes = readFileSync(DATA);
+	let bytes: Uint8Array = readFileSync(DATA);
 	const decoder = new MessageDecoder();
-	for (const message of decoder.decode(bytes)) {
+	decoder.decode(bytes);
+	if (decoder.buffered) {
+		// The server stopped partway through writing an edit, which its
+		// client will send again.
+		bytes = bytes.subarray(0, bytes.length - decoder.buffered);
+		truncateSync(DATA, bytes.length);
+	}
+
+	// Throws if the history no longer matches its checkpoints.
+	const verified = await verifyHistory(bytes);
+	for (const message of verified.messages) {
 		history.push(message);
 		inHistory.add(keyOf(message));
 	}
 
-	if (decoder.buffered) {
-		// The server stopped partway through writing an edit, which its
-		// client will send again.
-		truncateSync(DATA, bytes.length - decoder.buffered);
-	}
-
+	stored.push(bytes);
+	loaded = verified.chain;
+	checkpointed = verified.covered;
 	// Brings the encoder to the end of the file, discarding the bytes.
 	file.encode(history);
 }
+
+/** The keys which sign checkpoints, and the document's id, which they name. */
+const KEY = DATA && DATA + ".key";
+const ALGORITHM = {name: "ECDSA", namedCurve: "P-256"};
+let keys: CryptoKeyPair;
+let document: string;
+if (KEY && existsSync(KEY)) {
+	const saved = JSON.parse(readFileSync(KEY, "utf8"));
+	document = saved.document;
+	keys = {
+		privateKey: await crypto.subtle.importKey(
+			"jwk",
+			saved.privateKey,
+			ALGORITHM,
+			true,
+			["sign"],
+		),
+		publicKey: await crypto.subtle.importKey(
+			"jwk",
+			saved.publicKey,
+			ALGORITHM,
+			true,
+			["verify"],
+		),
+	};
+} else {
+	keys = await generateCheckpointKeys();
+	document = loaded?.document ?? crypto.randomUUID();
+	if (KEY) {
+		writeFileSync(
+			KEY,
+			JSON.stringify({
+				document,
+				privateKey: await crypto.subtle.exportKey("jwk", keys.privateKey),
+				publicKey: await crypto.subtle.exportKey("jwk", keys.publicKey),
+			}),
+		);
+	}
+}
+
+if (loaded && loaded.document !== document) {
+	throw new Error(
+		`${DATA} is the history of ${loaded.document}, not ${document}`,
+	);
+}
+
+/** The hashes of the history, for its checkpoints. */
+const chain = loaded ?? new HistoryChain(document);
+if (!loaded) {
+	chain.add(history);
+}
+
+const publicKey = new Uint8Array(
+	await crypto.subtle.exportKey("raw", keys.publicKey),
+);
+
+let signing = false;
+setInterval(async () => {
+	if (signing || chain.count === checkpointed) {
+		return;
+	}
+
+	signing = true;
+	try {
+		// Edits which arrive meanwhile are stored before the checkpoint, which
+		// covers only those before it began.
+		const checkpoint = await chain.checkpoint(Date.now(), keys);
+		store(file.encodeCheckpoint(checkpoint));
+		checkpointed = checkpoint.count;
+	} finally {
+		signing = false;
+	}
+}, CHECKPOINT);
 
 let state = rebuild();
 
@@ -125,29 +242,24 @@ setInterval(() => {
 }, Math.min(GRACE, 10_000));
 
 function onEdits(socket: Socket, bytes: Uint8Array): void {
-	// The history says when the server had each edit, to the second, which
-	// the format writes only when it changes.
-	const time = Math.floor(Date.now() / 1000) * 1000;
 	const fresh: StateMessage[] = [];
 	try {
 		for (const message of socket.data.decoder.decode(bytes)) {
 			const key = keyOf(message);
 			// A client resends edits after reconnecting, in case they were lost.
 			if (!inHistory.has(key)) {
-				const stamped = {...message, time};
 				// Throws for a message no copy would make, before it is kept.
-				state.receive(stamped);
-				history.push(stamped);
+				state.receive(message);
+				history.push(message);
 				inHistory.add(key);
-				fresh.push(stamped);
+				fresh.push(message);
 			}
 		}
 	} finally {
 		// Whatever was kept before a bad message is saved and passed on.
 		if (fresh.length) {
-			if (DATA) {
-				appendFileSync(DATA, file.encode(fresh));
-			}
+			store(file.encode(fresh));
+			chain.add(fresh);
 
 			for (const other of sockets) {
 				if (other !== socket && other.data.id) {
@@ -251,6 +363,18 @@ const server = Bun.serve<Connection>({
 		} else if (pathname === "/client.js") {
 			return new Response(client, {
 				headers: {"Content-Type": "text/javascript"},
+			});
+		} else if (pathname === "/history") {
+			return new Response(new Blob(stored as BlobPart[]), {
+				headers: {
+					"Content-Type": "application/octet-stream",
+					"Content-Disposition": 'attachment; filename="history.revise"',
+				},
+			});
+		} else if (pathname === "/key") {
+			return Response.json({
+				document,
+				key: Buffer.from(publicKey).toString("hex"),
 			});
 		} else if (pathname === "/state") {
 			// For tests: what the server holds.

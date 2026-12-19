@@ -37,6 +37,12 @@ export interface StateMessage {
 
 	/** Who made the edit, such as a user's id, as its sender says. As `time`. */
 	author?: string;
+
+	/**
+	 * How the edit came about, such as "type" or "paste", as its sender says:
+	 * the `source` given to `applyEdit`. As `time`.
+	 */
+	source?: string;
 }
 
 /**

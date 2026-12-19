@@ -41,6 +41,7 @@ function plain(message: StateMessage): string {
 		revert: message.revert,
 		time: message.time,
 		author: message.author,
+		source: message.source,
 	});
 }
 
@@ -157,6 +158,11 @@ test("arbitrary messages round trip", () => {
 			const author = authors[below(authors.length)];
 			if (author !== undefined) {
 				message.author = author;
+			}
+
+			const source = [undefined, "type", "paste"][below(3)];
+			if (source !== undefined) {
+				message.source = source;
 			}
 
 			if (random() < 0.3) {
@@ -378,6 +384,38 @@ test("clocks are one more than the parents'", () => {
 		encodeMessages({id: [8, "a"], parents: [[7, "b"], [2, "a"]], edit: [0]}),
 	);
 	Assert.equal(message.id, [8, "a"]);
+});
+
+test("checkpoints pass through a stream between messages", () => {
+	const checkpoint = {
+		document: "doc",
+		count: 1,
+		time: 1_700_000_000_000,
+		hash: new Uint8Array(32).fill(7),
+		key: new Uint8Array(65).fill(4),
+		signature: new Uint8Array(64).fill(9),
+	};
+	const message: StateMessage = {
+		id: [1, "a"],
+		parents: [],
+		edit: [0, "", "x", 0],
+		source: "type",
+	};
+	const encoder = new MessageEncoder();
+	const bytes = [
+		encoder.encode(message),
+		encoder.encodeCheckpoint(checkpoint),
+		encoder.encode({...message, id: [2, "a"], parents: [[1, "a"]]}),
+	];
+	const found: Array<[unknown, number]> = [];
+	const decoder = new MessageDecoder({
+		onCheckpoint: (checkpoint, before) => found.push([checkpoint, before]),
+	});
+	const messages = bytes.flatMap((piece) => decoder.decode(piece));
+	Assert.is(messages.length, 2);
+	Assert.equal(found, [[checkpoint, 1]]);
+	// A reader which does not look for checkpoints skips them.
+	Assert.is(decodeMessages(encodeMessages(message)).length, 1);
 });
 
 test("records of unknown kinds are skipped", () => {

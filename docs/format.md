@@ -46,7 +46,7 @@ The context holds:
     edit. The caret is just after the edit's last change, and the length is
     the document's length after the edit. Both are unknown after a revert,
     and before the copy's first edit.
-  - **author:** set by an AUTHOR record, or unknown.
+  - **author** and **source:** set by AUTHOR and SOURCE records, or unknown.
 - **previous:** the copy of the last message.
 - **time:** set by a TIME record, or unknown.
 
@@ -148,10 +148,13 @@ These fields follow, in order:
 
 ### Records
 
-A record is followed by a uint payload length, then the payload. A record
-says something about the messages after it, and the decoder passes what it
-says on as fields of those messages. Readers skip records of kinds they
-don't know. A record of a known kind must use exactly its payload.
+A record is followed by a uint payload length, then the payload. Readers
+skip records of kinds they don't know. A record of a known kind must use
+exactly its payload.
+
+Most records say something about the messages after them, and the decoder
+passes what they say on as fields of those messages. Checkpoints stand on
+their own.
 
 - **TIME (k = 0):** sets the stream's time, in milliseconds since 1970. The
   payload is:
@@ -164,13 +167,67 @@ don't know. A record of a known kind must use exactly its payload.
 - **AUTHOR (k = 1):** sets a copy's author. The payload is a copy reference,
   then the author as a text, or nothing, which makes the author unknown.
   Every later message from that copy gets this value as `author`.
+- **PADDING (k = 2):** reserved for padding, such as making sealed chunks
+  the same size. Readers skip it.
+- **PRESENCE (k = 3):** reserved for cursors and selections, which are sent
+  but not kept.
+- **SOURCE (k = 4):** sets how a copy's edits came about, such as `type`,
+  `paste`, `drop`, `cut`, `compose` (an input method) or `replace`
+  (autocorrect). The payload is laid out as AUTHOR's, and every later
+  message from that copy gets this value as `source`.
+- **CHECKPOINT (k = 5):** a signed statement of what the history held at a
+  time (see Checkpoints, below). The payload is:
+  - the document's id, as a text;
+  - the number of messages it covers, from the start of the history, as a
+    uint;
+  - the time by the signer's clock, in milliseconds since 1970, as a uint;
+  - the hash, the public key and the signature, each as a uint byte length
+    followed by the bytes.
 
-Time and author are claims made by whoever sent the message; nothing checks
-them. A server can overwrite them with what it knows, such as the time it
-received the message.
+  A checkpoint comes after the messages it covers, though not necessarily
+  right after them.
 
-Kinds 2 to 31 are reserved for later versions. Old readers can skip them, so
-they can be added without a new version byte.
+Time, author and source are claims made by whoever sent the message, and
+nothing checks them. Checkpoints are what a server vouches for.
+
+Kinds 6 to 31 are reserved for later versions.
+
+### Extending the format
+
+Records never change what a document says. A reader that skips every
+record it doesn't know builds the same document as one that knows them
+all. So metadata, such as times, authors, padding and presence, can be
+added as new record kinds without a new version byte.
+
+Anything that changes the document, such as suggestions, accepting them,
+or moving text, needs the spare flag `0x20` of a general message. Readers of
+version 1 reject that flag, so they fail instead of building a different
+document. A later version will say that the flag is followed by a uint
+kind.
+
+## Checkpoints
+
+A checkpoint chains the history's messages, in the order the history keeps
+them, and the signer signs the result. Here `‖` joins bytes, a string
+stands for its UTF-8 bytes, `u32` and `u64` are big-endian unsigned
+integers, and `str(s)` is `u32(length of s in UTF-8 bytes) ‖ s`.
+
+- The chain starts at `h₀ = SHA-256("revise/history/1" ‖ str(document))`.
+- Each checkpoint takes the hash of the one before it (or `h₀`) and adds the
+  messages it covers that the one before did not:
+  `h = SHA-256(h_previous ‖ u32(len m₁) ‖ m₁ ‖ u32(len m₂) ‖ m₂ ‖ …)`.
+  Each `mᵢ` is the message encoded as a stream of its own, which is its one
+  canonical encoding, including the records it needs for its time, author
+  and source.
+- The signature is ECDSA on P-256 with SHA-256, in the 64-byte form
+  `r ‖ s`, over:
+  `"revise/checkpoint/1" ‖ str(document) ‖ u64(count) ‖ u64(time) ‖ h`.
+  The key is the 65-byte uncompressed public key.
+
+To check a history, recompute the chain at each checkpoint, check that the
+count matches the messages so far, check each signature, and check that
+the times never go back. Whether to trust the key is up to the reader. A
+signer using another algorithm would use a new record kind.
 
 ## Encoding
 
@@ -178,9 +235,9 @@ To encode a message, an encoder:
 
 1. writes an AUTHOR record if the message's author differs from its copy's
    author in the context;
-2. then writes a TIME record if the message's time differs from the
-   stream's time;
-3. then writes the message:
+2. then a SOURCE record if the message's source differs from its copy's;
+3. then a TIME record if the message's time differs from the stream's;
+4. then the message:
    - as a keystroke, if it fits one;
    - otherwise as a general message, setting every flag that applies.
 
@@ -201,6 +258,8 @@ encode again.
 
 ## Sizes
 
-Typing comes to about 2.2 to 2.6 bytes a keystroke as a stream (one byte
-of header and the text), against about 90 bytes as JSON. A keystroke
+Typing comes to about 2 to 2.6 bytes a keystroke as a stream (one byte of
+header and the text), against about 90 bytes as JSON. With a time in
+milliseconds on every keystroke, a TIME record of about 4 bytes goes before
+each one, for about 6 bytes a keystroke (2.5 compressed). A keystroke
 encoded alone, as a stream of its own, takes about 29 bytes.

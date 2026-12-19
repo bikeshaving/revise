@@ -301,6 +301,8 @@ function *Client(this: Context) {
 					state = new EditableState({
 						id,
 						snapshot: data.snapshot,
+						// Each edit says when it was made, for the history.
+						now: Date.now,
 						send(message) {
 							unconfirmed.push(message);
 							if (welcomed) {
@@ -473,6 +475,7 @@ function *Client(this: Context) {
 					<span class="in-flight">
 						↑{link.up} ↓{link.down}
 					</span>
+					<a href="/history" class="download">Download the history</a>
 					<span class="bytes">
 						Edits: {formatBytes(link.sent + link.received)}, which would be{" "}
 						{formatBytes(link.json)} as JSON
