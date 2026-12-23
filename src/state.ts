@@ -264,6 +264,22 @@ export interface SavedState {
 	history: SavedHistoryStep[];
 }
 
+export interface EditOptions {
+	/** How the edit came about, such as "type" or "paste". */
+	source?: string;
+
+	/** Whether undo can take the edit back. True unless given. */
+	history?: boolean;
+
+	/**
+	 * Whether undo takes the edit back along with the last step, whatever
+	 * either of them did, even after a checkpoint or an edit from elsewhere.
+	 * For an app which decides where its steps end: give it with each edit of
+	 * a step but the first. Right after an undo it starts a step of its own.
+	 */
+	join?: boolean;
+}
+
 export interface SavedHistoryStep {
 	/** Which stack the step is on, or "current" for the step being typed. */
 	stack: "undo" | "redo" | "current";
@@ -492,17 +508,16 @@ export class EditableState {
 		return peers;
 	}
 
-	applyEdit(
-		edit: Edit,
-		options?: string | {source?: string; history?: boolean},
-	): void {
+	applyEdit(edit: Edit, options?: string | EditOptions): void {
 		let source: string | undefined;
 		let recordHistory = true;
+		let join = false;
 		if (typeof options === "string") {
 			source = options;
 		} else if (options) {
 			source = options.source;
 			recordHistory = options.history ?? true;
+			join = options.join ?? false;
 		}
 
 		edit = edit.normalize();
@@ -514,7 +529,7 @@ export class EditableState {
 
 		this[_keyer].transform(edit);
 		if (message && recordHistory && source !== "history") {
-			this[_history].append(edit, message.id, this[_foreign]);
+			this[_history].append(edit, message.id, this[_foreign], join);
 		} else if (message) {
 			// Edits on either side of one outside the history are not grouped.
 			this[_foreign]++;
@@ -658,10 +673,7 @@ export class EditableState {
 		return this[_place](presence);
 	}
 
-	setValue(
-		newValue: string,
-		options?: string | {source?: string; history?: boolean},
-	): void {
+	setValue(newValue: string, options?: string | EditOptions): void {
 		const edit = Edit.diff(this.value, newValue);
 		this.applyEdit(edit, options);
 	}

@@ -150,7 +150,7 @@ All are optional. Those for working with other copies are under [Collaboration](
 
 ### Methods
 
-- **`applyEdit(edit, options?): void`** — Apply an edit, updating value, keyer, history, and selection. Options can be a source string or `{source?, history?}`. With `history: false`, undo does not take the edit back.
+- **`applyEdit(edit, options?): void`** — Apply an edit, updating value, keyer, history, and selection. Options can be a source string or `{source?, history?, join?}`. With `history: false`, undo does not take the edit back. With `join: true`, undo takes it back along with the last step, even after a checkpoint or someone else's edit.
 
 - **`setValue(newValue, options?): void`** — Set a new value by computing a diff against the current value.
 

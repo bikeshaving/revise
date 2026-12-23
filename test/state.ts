@@ -1235,4 +1235,132 @@ collabTest("the state is up to date when it sends an edit", () => {
 	]);
 });
 
+collabTest("a joined edit is undone with the last step, whatever it is", () => {
+	const {states: [a, b], sync} = network("one two", ["a", "b"]);
+	// Replaces a word, as typing over it does, while someone else types.
+	a.applyEdit(new Edit([4, "two", "t", 7]));
+	sync();
+	b.setValue("> one t");
+	sync();
+	a.applyEdit(new Edit([7, "", "en", 7]), {join: true});
+	sync();
+	Assert.is(b.value, "> one ten");
+	Assert.ok(a.undo());
+	sync();
+	Assert.is(a.value, "> one two");
+	Assert.is(b.value, "> one two");
+	Assert.not(a.canUndo());
+	Assert.ok(a.redo());
+	Assert.is(a.value, "> one ten");
+
+	// Even once it has been undone and redone, and after a checkpoint.
+	a.checkpoint();
+	a.applyEdit(new Edit([0, ">", "#", 9]), {join: true});
+	Assert.is(a.value, "# one ten");
+	const saved =
+		new EditableState({saved: JSON.parse(JSON.stringify(a.save()))});
+	for (const state of [a, saved]) {
+		Assert.ok(state.undo());
+		Assert.is(state.value, "> one two");
+		Assert.not(state.canUndo());
+		Assert.ok(state.redo());
+		Assert.is(state.value, "# one ten");
+	}
+
+	// Right after an undo, the last step is not what came before.
+	a.setValue("# one ten!");
+	a.setValue("# one ten!?", {join: true});
+	a.undo();
+	a.setValue("# one ten.", {join: true});
+	a.undo();
+	Assert.is(a.value, "# one ten");
+	a.undo();
+	Assert.is(a.value, "> one two");
+});
+
+collabTest("steps joined at random undo and redo whole", () => {
+	let seed = 11;
+	const random = (): number =>
+		(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
+	const pick = (n: number): number => Math.floor(random() * n);
+	const change = (state: EditableState, join: boolean): void => {
+		const {value} = state;
+		const start = pick(value.length + 1);
+		const end = Math.min(value.length, start + pick(3));
+		const text = "xyz".slice(0, pick(4));
+		state.applyEdit(
+			new Edit([
+				start,
+				value.slice(start, end),
+				text,
+				value.length,
+			]).normalize(),
+			{join},
+		);
+	};
+
+	for (let run = 0; run < 150; run++) {
+		// Alone, each step is one place in a stack of values.
+		const alone = new EditableState({value: "abcdef"});
+		const values = [alone.value];
+		for (let i = 0; i < 6; i++) {
+			alone.checkpoint();
+			alone.setValue(alone.value + i);
+			for (let j = pick(4); j > 0; j--) {
+				change(alone, true);
+			}
+
+			if (alone.value !== values[values.length - 1]) {
+				values.push(alone.value);
+			}
+		}
+
+		const seen = [alone.value];
+		while (alone.undo()) {
+			seen.push(alone.value);
+		}
+
+		Assert.equal(seen.reverse(), values, `run ${run}`);
+		while (alone.redo());
+		Assert.is(alone.value, values[values.length - 1]);
+
+		// While others only add text, undoing it all leaves just theirs.
+		const {states, sync} = network("abcdef", ["a", "b", "c"]);
+		const [a, ...others] = states;
+		for (let i = 0; i < 40; i++) {
+			const action = random();
+			if (action < 0.4) {
+				const other = others[pick(2)];
+				const {length} = other.value;
+				other.applyEdit(
+					new Edit([pick(length + 1), "", "BC"[pick(2)], length]),
+				);
+			} else if (action < 0.5) {
+				a.undo();
+			} else if (action < 0.6) {
+				a.redo();
+			} else {
+				change(a, random() < 0.6);
+			}
+
+			if (random() < 0.4) {
+				sync();
+			}
+		}
+
+		sync();
+		while (a.redo());
+		const all = a.value;
+		while (a.undo());
+		sync();
+		Assert.is(a.value.replace(/[BC]/g, ""), "abcdef", `run ${run}`);
+		while (a.redo());
+		sync();
+		Assert.is(a.value, all, `run ${run}`);
+		for (const other of others) {
+			Assert.is(other.value, all, `run ${run}`);
+		}
+	}
+});
+
 collabTest.run();

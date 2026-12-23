@@ -138,6 +138,8 @@ together value, keyer, history, and selection.
   edit ids. The state drives it; you rarely need it directly.
 - `selection: SelectionRange | undefined` — Selection computed from the last edit.
 - `applyEdit(edit, options?): void` — Apply an edit, updating value/keyer/history/selection.
+  With `{join: true}`, undo takes it back along with the last step: for an app
+  which decides where its own steps end, whatever happens in between.
 - `setValue(newValue, options?): void` — Set a new value by diffing against the current value.
 - `undo(): Edit | null` — Undo the last edit group. Returns the change it
   made, for moving marks of your own, or null if there was nothing to undo.

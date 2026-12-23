@@ -1,6 +1,8 @@
 import {Edit} from "../edit.js";
 import type {EditId} from "./message.js";
 
+const _join = Symbol.for("EditHistory._join");
+
 /**
  * An edit equal to `edit` whose strings share nothing with any other string.
  * Composing builds each string out of slices of the last, and engines keep
@@ -114,10 +116,13 @@ export class EditHistory {
 
 	/**
 	 * Records a local edit with the id it was given in the log. `mark` counts
-	 * the changes from outside the history so far.
+	 * the changes from outside the history so far. With `join`, the edit goes
+	 * in the latest group, whatever either of them did.
 	 */
-	append(edit: Edit, id: EditId, mark = 0): void {
+	append(edit: Edit, id: EditId, mark = 0, join = false): void {
 		if (isNoop(edit)) {
+			return;
+		} else if (join && this[_join](edit, id, mark)) {
 			return;
 		} else if (this.redoStack.length) {
 			this.redoStack.length = 0;
@@ -182,6 +187,34 @@ export class EditHistory {
 			...this.undoStack,
 			...this.redoStack,
 		];
+	}
+
+	/**
+	 * Adds an edit to the latest group. Returns false if there is none which
+	 * it can join: right after an undo, the latest is not what came before.
+	 */
+	[_join](edit: Edit, id: EditId, mark: number): boolean {
+		const group = this.current ?? this.undoStack[this.undoStack.length - 1];
+		if (!group || group.skipped || this.redoStack.length) {
+			return false;
+		} else if (!this.current) {
+			this.current = this.undoStack.pop();
+		}
+
+		if (group.ids.length > group.edits) {
+			// It was undone and redone. Reverting the redo takes back all of it.
+			group.ids = group.ids.slice(-1);
+			group.edits = 1;
+		}
+
+		group.ids.push(id);
+		group.edits++;
+		// Something from outside in between makes the change more than the
+		// group's own, so undoing it goes by the ids alone.
+		group.edit = group.edit !== null && group.mark === mark
+			? group.edit.compose(edit)
+			: null;
+		return true;
 	}
 }
 
