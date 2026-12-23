@@ -12,6 +12,7 @@ const state = new EditableState({value: "Ad\n"});
 (window as any).state = state;
 
 function *App(this: Context) {
+	(window as any).refresh = () => this.refresh();
 	for ({} of this) {
 		yield (
 			<Editable state={state} onstatechange={() => this.refresh()}>

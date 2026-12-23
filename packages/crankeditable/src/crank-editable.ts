@@ -10,7 +10,7 @@ import {
 } from "@b9g/revise/contentarea.js";
 import type {SelectionRange} from "@b9g/revise/contentarea.js";
 import {Edit} from "@b9g/revise/edit.js";
-import {EditableState} from "@b9g/revise/state.js";
+import {EditableState, mapSelection} from "@b9g/revise/state.js";
 
 export type {SelectionRange};
 export {ContentAreaElement, EditableState};
@@ -66,6 +66,11 @@ export function *Editable(this: Context<EditableProps>, {
 	let pendingSelection: SelectionRange | undefined;
 	let historySelection: SelectionRange | undefined;
 	let area: ContentAreaElement | undefined;
+	// The selection on the page as this last knew it, and the text it was in.
+	// The browser says that a selection has changed a moment after it has, and
+	// a render can come before then.
+	let known: SelectionRange | undefined;
+	let rendered = "";
 	// How the next edit comes about, from the beforeinput before it.
 	let input: string | undefined;
 	// connectedCallback calls validate() with source=null before this.after()
@@ -208,7 +213,8 @@ export function *Editable(this: Context<EditableProps>, {
 		if (!area || composition) return;
 
 		const sel = area.getSelectionRange();
-		if (liveSelectionRange(area)) {
+		known = liveSelectionRange(area);
+		if (known) {
 			state.select(sel);
 		}
 
@@ -243,12 +249,19 @@ export function *Editable(this: Context<EditableProps>, {
 		// After a remote edit, the state has moved the selection with the text
 		// around it; the DOM still has it at the old index.
 		const live = area && liveSelectionRange(area);
-		const selectionRange =
-			pendingSelection ??
-			historySelection ??
-			(live && state.source === "remote" && state.selection
-				? state.selection
-				: live);
+		let selectionRange = pendingSelection ?? historySelection ?? live;
+		let isHeard = true;
+		if (live && selectionRange === live && state.source === "remote") {
+			if (!isSameRange(live, known)) {
+				// The state has yet to hear of it, and there may be another render
+				// before it does.
+				isHeard = false;
+				selectionRange = mapSelection(live, Edit.diff(rendered, state.value));
+			} else if (state.selection) {
+				selectionRange = state.selection;
+			}
+		}
+
 		pendingSelection = undefined;
 		historySelection = undefined;
 
@@ -277,10 +290,23 @@ export function *Editable(this: Context<EditableProps>, {
 					}
 				}
 			}
+
+			known = isHeard ? liveSelectionRange(el) : undefined;
+			rendered = state.value;
 		});
 
 		yield createElement("content-area", null, children);
 	}
+}
+
+function isSameRange(
+	a: SelectionRange,
+	b: SelectionRange | undefined,
+): boolean {
+	return !!b &&
+		a.start === b.start &&
+		a.end === b.end &&
+		a.direction === b.direction;
 }
 
 function liveSelectionRange(
