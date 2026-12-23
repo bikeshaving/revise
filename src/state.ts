@@ -14,10 +14,11 @@ import {
 	receiveMessage,
 	revertEdits,
 	reverting,
+	Review,
 	snapshotLog,
 	trimLog,
 } from "./internal/merge.js";
-import type {Log, StateSnapshot} from "./internal/merge.js";
+import type {Log, ReviewSpan, StateSnapshot} from "./internal/merge.js";
 import {checkPresence, compareIds, TrimmedError} from "./internal/message.js";
 import type {
 	EditId,
@@ -48,12 +49,14 @@ const _held = Symbol.for("EditableState._held");
 const _early = Symbol.for("EditableState._early");
 const _announce = Symbol.for("EditableState._announce");
 const _place = Symbol.for("EditableState._place");
+const _follow = Symbol.for("EditableState._follow");
 const _movePeers = Symbol.for("EditableState._movePeers");
 
 export type {SelectionRange};
 export type {EditId, StateMessage, StatePresence, StateSnapshot, StateVersion};
 export {Keyer, TrimmedError};
 export type {EditHistory, HistoryGroup};
+export type {Review, ReviewSpan};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	const ops = edit.operations();
@@ -756,6 +759,50 @@ export class EditableState {
 	}
 
 	/**
+	 * Takes back the given edits, whoever made them, leaving every other in
+	 * place, as undo does for this copy's own: to reject a change, or to bring
+	 * back what one deleted. It is a step of its own, which undo() takes back.
+	 * Returns the change to the value, or null if there was nothing to do.
+	 *
+	 * Throws a `TrimmedError` if this copy has trimmed any of them. A copy
+	 * which has trimmed one that this copy has not cannot take the revert, and
+	 * has to start again from a snapshot.
+	 */
+	revert(ids: EditId[]): Edit | null {
+		const {trimmed} = this[_log];
+		for (const id of ids) {
+			if (id[0] <= (trimmed.get(id[1]) ?? 0)) {
+				throw new TrimmedError(id, "cannot be reverted once it is trimmed");
+			}
+		}
+
+		const result = revertEdits(this[_log], ids);
+		if (!result) {
+			return null;
+		}
+
+		const {message, edit} = result;
+		this[_generation]++;
+		this[_history].checkpoint();
+		this[_follow](edit);
+		this[_history].append(edit, message.id, this[_foreign]);
+		this[_history].checkpoint();
+		// Last, as for an edit.
+		this[_send]?.(message);
+		return edit;
+	}
+
+	/**
+	 * The history of the document, for an app to show what it was, and what
+	 * changed since, by whom. It goes back to what was last trimmed. For more,
+	 * or to know the times and authors of edits, which a state does not keep,
+	 * keep the messages yourself, and review a state made from those.
+	 */
+	review(): Review {
+		return new Review(this[_log]);
+	}
+
+	/**
 	 * Whether undo() would change anything. A group whose text others have
 	 * since taken back has nothing to undo, and doesn't count.
 	 */
@@ -953,6 +1000,14 @@ export class EditableState {
 		}
 	}
 
+	/** Follows a revert which this copy has made. */
+	[_follow](edit: Edit): void {
+		this[_keyer].transform(edit);
+		this[_selection] = selectionRangeFromEdit(edit);
+		this[_movePeers](edit, this.id);
+		this[_source] = "history";
+	}
+
 	/** Undoes or redoes a step, and sends the revert which did it. */
 	[_step](kind: "undo" | "redo"): Edit | null {
 		this[_generation]++;
@@ -987,10 +1042,7 @@ export class EditableState {
 		}
 
 		const {message, edit} = result;
-		this[_keyer].transform(edit);
-		this[_selection] = selectionRangeFromEdit(edit);
-		this[_movePeers](edit, this.id);
-		this[_source] = "history";
+		this[_follow](edit);
 		return {message, edit, mark: this[_foreign]};
 	}
 

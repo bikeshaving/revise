@@ -297,6 +297,48 @@ const state = new EditableState({
 
 Give those when you make the state, and set `room` whenever sharing starts. The first thing to send is a `snapshot()` for a new copy, or `since(version)` for one which was here before, then `presence()`, if there is one. Set `room` in the same turn, so that no edit falls between. The undo history carries on through all of it.
 
+### Reviewing history
+
+**`review(): Review`** replays the history, to show what the document was and what has changed since, by whom. It is as of when you call it. It takes a few hundred bytes for each edit, so let go of it when done.
+
+- **`read(version): string`** — The text as of a version.
+
+- **`compare(from?, to?): ReviewSpan[]`** — The text of two versions as one, in runs. From the start of the history to now, if not given. Each run has:
+  - `text`
+  - `change` — `"insert"` if only the later version has it, `"delete"` if only the earlier one does, or null if both do.
+  - `id` — The edit which typed it, or null if the document began with it. The second part of an id is the copy which made the edit.
+  - `by` — The edits which made the change.
+
+- **`messages: StateMessage[]`** — Every edit, in order. For a timeline, add them to a version one at a time.
+
+**`revert(ids): Edit | null`** takes back the given edits, whoever made them, and leaves every other in place. It is a new edit, so the history keeps both, and `undo()` takes it back. An edit is taken back whole, everywhere it changed the text.
+
+```js
+const lastSeen = state.version;
+// ... later
+const spans = state.review().compare(lastSeen);
+
+// Who wrote what is there now
+const authors = spans
+  .filter((span) => span.change !== "delete")
+  .map((span) => [span.text, span.id && span.id[1]]);
+
+// Reject the first change
+const change = spans.find((span) => span.change);
+if (change) state.revert(change.by);
+```
+
+Typing makes a run for each keystroke, so group them as suits your page: by author, by place, or by time. A state does not keep the time or author of each message. If you store the messages, look those up by id. To review a stored history which goes back further than the state does, make a state from it:
+
+```js
+const past = new EditableState({
+  snapshot: {base, trimmed: {}, heads: [], messages},
+});
+const review = past.review();
+```
+
+Here `base` is the text the document began with. Send reverts from the live state, not from this one. Both `read()` and `compare()` throw a `TrimmedError` for a version from before what was trimmed, and so does `revert()` for an edit which was trimmed. A copy which has trimmed an edit that another reverts has to start again from a snapshot, so trim less if people can reject old changes.
+
 ### Trimming
 
 A state keeps a log of edits, so that it can place edits which arrive late and undo old ones. The start of the log can go once every other copy has it and nobody's undo can reach it.

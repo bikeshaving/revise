@@ -450,6 +450,14 @@ function place(
 	return [isTentative ? result : end, right];
 }
 
+/** A place in the union string, between two segments. */
+interface Cursor {
+	index: number;
+
+	/** The length of the document before it. */
+	length: number;
+}
+
 /**
  * Lifts an edit from its author's document onto the union string, and
  * returns the change it makes to this copy's document, of length `length`,
@@ -460,13 +468,16 @@ function place(
  * its left in the author's document; see `place` for where, if others are
  * there too.
  *
- * `all` says the edit had seen every edit in the log.
+ * `all` says the edit had seen every edit in the log. Then `cursor`, if
+ * given, is where to start looking, and is left where the edit was: edits
+ * mostly come near the last one.
  */
 function lift(
 	segments: Segment[],
 	entry: Entry,
 	all: boolean,
 	length?: number,
+	cursor?: Cursor,
 ): Edit | undefined {
 	const want = length !== undefined;
 	const insertSeq: S.Subseq = [];
@@ -485,7 +496,34 @@ function lift(
 	// author's nth character it sits immediately behind that character.
 	let i = 0;
 	let offset = 0;
-	for (const op of new Edit(entry.edit!).operations()) {
+	const operations = new Edit(entry.edit!).operations();
+	let skipped = 0;
+	if (cursor) {
+		// Back to before the last character which the edit leaves in place, so
+		// that it still finds its way to right behind it.
+		const start = operations[0].type === "retain" ? operations[0].end : 0;
+		({index: i, length: skipped} = cursor);
+		while (i > 0 && skipped >= start) {
+			i--;
+			if (isVisible(segments[i])) {
+				skipped -= segments[i].text.length;
+			}
+		}
+
+		cursor.length = skipped;
+	}
+
+	for (const op of operations) {
+		if (cursor && op.type === "retain") {
+			if (op === operations[operations.length - 1]) {
+				break;
+			}
+
+			cursor.length += op.end - op.start - skipped;
+		} else if (cursor && op.type === "insert") {
+			cursor.length += op.value.length;
+		}
+
 		if (op.type === "insert") {
 			if (offset > 0) {
 				split(segments, i++, offset);
@@ -521,7 +559,9 @@ function lift(
 		}
 
 		const deleting = op.type === "delete";
-		for (let n = op.end - op.start; n > 0;) {
+		const count = op.end - op.start - skipped;
+		skipped = 0;
+		for (let n = count; n > 0;) {
 			if (i >= segments.length) {
 				throw new Error("Edit does not fit the document it was made for");
 			}
@@ -572,6 +612,11 @@ function lift(
 
 			i++;
 		}
+	}
+
+	if (cursor) {
+		cursor.index = i;
+		cursor.length -= offset;
 	}
 
 	if (!want) {
@@ -1026,18 +1071,26 @@ export function snapshotLog(log: Log): StateSnapshot {
 	};
 }
 
-/** The messages for the edits in the log which a version lacks. */
-export function messagesSince(log: Log, version: StateVersion): StateMessage[] {
-	const lacks = ([clock, site]: EditId): boolean =>
-		(version[site] ?? 0) < clock;
-	for (const [site, clock] of log.trimmed) {
-		if (lacks([clock, site])) {
+/** Throws a TrimmedError if a version lacks an edit which was trimmed. */
+function checkTrimmed(
+	trimmed: Map<string, number>,
+	version: StateVersion,
+): void {
+	for (const [site, clock] of trimmed) {
+		if ((version[site] ?? 0) < clock) {
 			throw new TrimmedError([
 				clock,
 				site,
 			], "is not in the version, and this copy has trimmed it");
 		}
 	}
+}
+
+/** The messages for the edits in the log which a version lacks. */
+export function messagesSince(log: Log, version: StateVersion): StateMessage[] {
+	checkTrimmed(log.trimmed, version);
+	const lacks = ([clock, site]: EditId): boolean =>
+		(version[site] ?? 0) < clock;
 
 	// Only the blocks from the first which holds an edit it lacks.
 	let first = log.packed.length;
@@ -1476,6 +1529,186 @@ function placeIndex(
 	}
 
 	return result;
+}
+
+const _segments = Symbol.for("Review._segments");
+const _trimmed = Symbol.for("Review._trimmed");
+const _version = Symbol.for("Review._version");
+const _seen = Symbol.for("Review._seen");
+
+/** A run of text from one or both of the versions which a review compares. */
+export interface ReviewSpan {
+	text: string;
+
+	/**
+	 * Whether the text is only in the later version, only in the earlier one,
+	 * or, if null, in both.
+	 */
+	change: "insert" | "delete" | null;
+
+	/** The edit which first typed the text, or null if the document began with it. */
+	id: EditId | null;
+
+	/**
+	 * The edits which made the change: to reject it, give them to `revert()`.
+	 * An edit may have changed other spans too, such as one which replaced a
+	 * word. Empty if nothing changed.
+	 */
+	by: EditId[];
+}
+
+/**
+ * The whole history of a document, replayed: any version of its text, and what
+ * changed between any two, by whom. It is as of when it was made, and takes a
+ * few hundred bytes for each edit, so let go of it when done.
+ *
+ * Versions are as from `EditableState.version`. To look at the history edit by
+ * edit, make one from each of the `messages` in turn.
+ */
+export class Review {
+	/** Every edit, in an order in which each comes after all it had seen. */
+	messages: StateMessage[];
+	declare [_segments]: Segment[];
+	declare [_trimmed]: Map<string, number>;
+	declare [_version]: Map<string, number>;
+
+	constructor(log: Log) {
+		const {base, messages} = snapshotLog(log);
+		messages.length -= log.waiting.length;
+		this.messages = messages;
+		this[_trimmed] = new Map(log.trimmed);
+		this[_version] = new Map(log.version);
+
+		// All of it stays live, so every character says which edits it is from.
+		const all = createLog(log.id, base);
+		all.floor = this[_trimmed];
+		for (const head of log.trimmedHeads) {
+			all.heads.set(keyOf(head), head);
+		}
+
+		let cursor: Cursor = {index: 0, length: 0};
+		for (const message of messages) {
+			const {id, parents, revert} = message;
+			const entry = createEntry(all, message);
+			const direct =
+				parents.length === all.heads.size &&
+				parents.every((parent) => all.heads.has(keyOf(parent)));
+			if (revert) {
+				link(all, entry, revert);
+			} else {
+				lift(
+					all.segments,
+					entry,
+					direct,
+					undefined,
+					direct ? cursor : undefined,
+				);
+			}
+
+			if (revert || !direct) {
+				cursor = {index: 0, length: 0};
+			}
+
+			all.entries.push(entry);
+			const own = all.sites.get(id[1]);
+			if (own) {
+				own.push(entry);
+			} else {
+				all.sites.set(id[1], [entry]);
+			}
+
+			for (const parent of parents) {
+				all.heads.delete(keyOf(parent));
+			}
+
+			all.heads.set(keyOf(id), id);
+		}
+
+		this[_segments] = all.segments;
+	}
+
+	/** The text as of a version. */
+	read(version: StateVersion): string {
+		const seen = this[_seen](version);
+		let text = "";
+		for (const segment of this[_segments]) {
+			if (isVisibleIn(segment, seen)) {
+				text += segment.text;
+			}
+		}
+
+		return text;
+	}
+
+	/**
+	 * The text of two versions as one, in runs which say what changed from the
+	 * first to the second. From the start of the history to the end, if not
+	 * given: then the runs which are not deleted are the text now, each with
+	 * the edit which typed it. Text which came and went in between is left out.
+	 */
+	compare(from?: StateVersion, to?: StateVersion): ReviewSpan[] {
+		const before = from ? this[_seen](from) : this[_trimmed];
+		const after = to ? this[_seen](to) : this[_version];
+		const spans: ReviewSpan[] = [];
+		for (const segment of this[_segments]) {
+			const was = isVisibleIn(segment, before);
+			const is = isVisibleIn(segment, after);
+			if (!was && !is) {
+				continue;
+			}
+
+			const id = segment.ins && segment.ins.id;
+			const by = was === is ? [] : causesOf(segment, before, after);
+			const change = was === is ? null : is ? "insert" : "delete";
+			const last = spans[spans.length - 1];
+			if (
+				last &&
+				last.change === change &&
+				isSameId(last.id, id) &&
+				last.by.length === by.length &&
+				last.by.every((cause, i) => isSameId(cause, by[i]))
+			) {
+				last.text += segment.text;
+			} else {
+				spans.push({text: segment.text, change, id, by});
+			}
+		}
+
+		return spans;
+	}
+
+	[_seen](version: StateVersion): Seen {
+		checkTrimmed(this[_trimmed], version);
+		return new Map(Object.entries(version));
+	}
+}
+
+function isSameId(a: EditId | null, b: EditId | null): boolean {
+	return a === b || (!!a && !!b && compareIds(a, b) === 0);
+}
+
+/** The edits which `after` has and `before` lacks that show or hide a run. */
+function causesOf(segment: Segment, before: Seen, after: Seen): EditId[] {
+	const causes = new Map<string, EditId>();
+	const isIn = (entry: Entry, seen: Seen): boolean =>
+		hasSeen(seen, entry) && isActiveIn(entry, seen);
+	const add = (entry: Entry): void => {
+		if (isIn(entry, before) === isIn(entry, after)) {
+			return;
+		} else if (hasSeen(before, entry) !== hasSeen(after, entry)) {
+			causes.set(keyOf(entry.id), entry.id);
+		} else {
+			// Something took it back, or took back what had.
+			entry.revertedBy!.forEach(add);
+		}
+	};
+
+	if (segment.ins) {
+		add(segment.ins);
+	}
+
+	segment.dels?.forEach(add);
+	return Array.from(causes.values()).sort(compareIds);
 }
 
 /** Stops waiting for a copy which has left for good. */

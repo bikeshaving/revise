@@ -317,6 +317,16 @@ what it had not seen, so a long-lived document needs to agree on who is
 still taking part, for instance with a server which forgets clients that
 stay away too long.
 
+**Reviewing history.** The log can say what the document was, who typed each
+part of it, and what changed:
+
+- `review(): Review` — Replays the history. `read(version)` is the text as of a
+  version, and `compare(from?, to?)` is the text of two versions in runs, each
+  with whether it was inserted or deleted, the edit which typed it, and the
+  edits which made the change.
+- `revert(ids): Edit | null` — Takes back any edits, whoever made them, as a
+  new edit which undo can take back: `state.revert(span.by)` rejects a change.
+
 **A server.** [`examples/server`](examples/server) is a WebSocket server for
 any number of documents, with a client page. Run it with
 `npm run example:server` and open http://localhost:3000 in several windows.

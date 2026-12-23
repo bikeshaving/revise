@@ -1513,4 +1513,165 @@ collabTest("removing a peer leaves its edits expected", () => {
 	Assert.is(a.trim({b: seen, c: c.version}) <= 1, true);
 });
 
+collabTest("a review says who typed what, and what changed", () => {
+	const {states: [a, b], sync} = network("The cat sat.", ["a", "b"]);
+	const start = a.version;
+	a.setValue("The black cat sat.");
+	sync();
+	const middle = a.version;
+	b.setValue("The black dog sat.");
+	sync();
+	const review = a.review();
+	Assert.is(review.read(start), "The cat sat.");
+	Assert.is(review.read(middle), "The black cat sat.");
+	Assert.is(review.read(a.version), a.value);
+	const [first, second] = review.messages.map((message) => message.id);
+	Assert.equal(review.compare(middle), [
+		{text: "The ", change: null, id: null, by: []},
+		{text: "black ", change: null, id: first, by: []},
+		{text: "cat", change: "delete", id: null, by: [second]},
+		{text: "dog", change: "insert", id: second, by: [second]},
+		{text: " sat.", change: null, id: null, by: []},
+	]);
+
+	// Backward, the same change the other way.
+	Assert.equal(
+		review.compare(a.version, middle).filter((span) => span.change),
+		[
+			{text: "cat", change: "insert", id: null, by: [second]},
+			{text: "dog", change: "delete", id: second, by: [second]},
+		],
+	);
+
+	// Rejecting it is a step which can be undone, and everyone follows.
+	const edit = a.revert([second]);
+	Assert.ok(edit);
+	sync();
+	Assert.is(b.value, "The black cat sat.");
+	Assert.is(a.revert([second]), null);
+	Assert.ok(a.undo());
+	sync();
+	Assert.is(b.value, "The black dog sat.");
+	Assert.ok(a.undo());
+	Assert.is(a.value, "The dog sat.");
+	Assert.not(a.canUndo());
+});
+
+collabTest(
+	"a review agrees with the past, and its changes can be rejected",
+	() => {
+		let seed = 5;
+		const random = (): number =>
+			(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
+		const pick = (n: number): number => Math.floor(random() * n);
+		let rejected = 0;
+		for (let run = 0; run < 200; run++) {
+			// No character comes twice, so each can be told from the others.
+			let next = 0x4e00;
+			const {states, sync} = network("abcdef", ["a", "b", "c"]);
+			const versions = [states[0].version];
+			for (let i = 0; i < 30; i++) {
+				const state = states[pick(3)];
+				const action = random();
+				if (action < 0.1) {
+					state.undo();
+				} else if (action < 0.15) {
+					state.redo();
+				} else if (action < 0.25) {
+					const {messages} = state.review();
+					if (messages.length) {
+						state.revert([messages[pick(messages.length)].id]);
+					}
+				} else {
+					const {value} = state;
+					const at = pick(value.length + 1);
+					const text = Array.from({length: pick(4)}, () =>
+						String.fromCharCode(next++)).join("");
+					state.applyEdit(
+						new Edit([at, value.slice(at, at + pick(3)), text, value.length])
+							.normalize(),
+					);
+				}
+
+				versions.push(state.version);
+				if (random() < 0.3) {
+					sync();
+				}
+			}
+
+			sync();
+			const [state] = states;
+			const review = state.review();
+			const snapshot = state.snapshot();
+			const from = versions[pick(versions.length)];
+			const to = random() < 0.5
+				? state.version
+				: versions[pick(versions.length)];
+			for (const version of [from, to]) {
+				const past = new EditableState({
+					snapshot: {
+						...snapshot,
+						messages: snapshot.messages.filter(({id: [clock, site]}) =>
+							(version[site] ?? 0) >= clock),
+					},
+				});
+				Assert.is(review.read(version), past.value, `run ${run}`);
+			}
+
+			const spans = review.compare(from, to);
+			const textOf = (without: string): string =>
+				spans.filter((span) => span.change !== without)
+					.map((span) => span.text)
+					.join("");
+			Assert.is(textOf("insert"), review.read(from), `run ${run}`);
+			Assert.is(textOf("delete"), review.read(to), `run ${run}`);
+
+			for (const {text, change, by} of review.compare(from)) {
+				Assert.is(by.length > 0, change !== null, `run ${run}`);
+				if (change) {
+					const copy = new EditableState({snapshot});
+					Assert.ok(copy.revert(by), `run ${run}`);
+					for (const char of text) {
+						Assert.is(
+							copy.value.includes(char),
+							change === "delete",
+							`run ${run}`,
+						);
+					}
+
+					rejected++;
+				}
+			}
+		}
+
+		Assert.ok(rejected > 500);
+	},
+);
+
+collabTest("a review of a long history, trimmed or packed", () => {
+	const {states: [a, b], sync} = network("start", ["a", "b"]);
+	for (let i = 0; i < 5000; i++) {
+		const {length} = a.value;
+		const at = i % 40 ? 1 + i % 40 : 0;
+		a.applyEdit(new Edit([at, "", String(i % 10), length]), {history: false});
+	}
+	sync();
+	b.setValue(b.value + " end", {history: false});
+	sync();
+	const review = a.review();
+	Assert.is(review.read({}), "start");
+	Assert.is(review.read(a.version), a.value);
+	Assert.is(review.compare().map((span) => span.text).join(""), a.value);
+
+	const trimmed = review.messages[0].id;
+	Assert.ok(a.trim({b: b.version}) > 0);
+	Assert.throws(() => a.revert([trimmed]), (err: Error) =>
+		err.name === "TrimmedError");
+	const rest = a.review();
+	Assert.throws(() => rest.read({}), (err: Error) => err.name ===
+		"TrimmedError");
+	Assert.is(rest.read(a.version), a.value);
+	Assert.is(rest.compare().map((span) => span.text).join(""), a.value);
+});
+
 collabTest.run();
