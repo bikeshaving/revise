@@ -1,3 +1,7 @@
+import {mkdtempSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+
 import {defineConfig} from "@playwright/test";
 
 // PORT lets several checkouts run the suite at once without sharing a server.
@@ -16,12 +20,13 @@ export default defineConfig({
 		},
 		{
 			command: "bun examples/server/server.ts",
-			url: `http://localhost:${serverPort}/state`,
+			url: `http://localhost:${serverPort}/d/demo/state`,
 			env: {
 				PORT: String(serverPort),
 				NODE_PATH: "website/node_modules",
 				GRACE: "4000",
 				CHECKPOINT: "1000",
+				DATA: join(mkdtempSync(join(tmpdir(), "revise-")), "documents.db"),
 			},
 			// A fresh server for each run: the tests expect its starting text.
 			reuseExistingServer: false,

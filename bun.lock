@@ -7,6 +7,7 @@
       "devDependencies": {
         "@b9g/eslint-config": "^0.1.10",
         "@b9g/libuild": "^0.2.38",
+        "@b9g/zen": "^0.1.8",
         "@eslint/js": "^10.0.1",
         "@playwright/test": "^1.58.2",
         "@stylistic/eslint-plugin": "^5.10.0",
@@ -20,6 +21,7 @@
         "playwright-test": "^8.1.1",
         "typescript": "^5.0.0",
         "uvu": "^0.5.6",
+        "zod": "^4.6.7",
       },
     },
   },
@@ -31,6 +33,8 @@
     "@b9g/eslint-config": ["@b9g/eslint-config@0.1.10", "", { "peerDependencies": { "@eslint/js": ">=9", "@stylistic/eslint-plugin": ">=3", "@typescript-eslint/eslint-plugin": ">=8", "@typescript-eslint/parser": ">=8", "eslint": ">=9", "eslint-plugin-acrocase": ">=0.0.1", "eslint-plugin-crank": ">=0.2.2", "eslint-plugin-esfold": ">=0.1.2" } }, "sha512-5uVBZvX+K4XoGilegJ5/tEH4Mzg5gf+/XdOF6I3QJxTX/5iOoyTuMChIKWHPI3oxBAHzbLHYxFeHoNrp7q2gRQ=="],
 
     "@b9g/libuild": ["@b9g/libuild@0.2.38", "", { "dependencies": { "@b9g/async-context": "^0.2.1", "c8": "^12.0.0", "commander": "^15.0.0", "esbuild": "^0.28.1", "expect": "^30.4.1", "glob": "^13.0.6", "pretty-format": "^30.4.1" }, "peerDependencies": { "playwright": "^1.40.0", "typescript": "^5.0.0 || ^6.0.0" }, "optionalPeers": ["playwright", "typescript"], "bin": { "libuild": "cli.js" } }, "sha512-LMH+JG1myVDC6+xdZdL9shZoZZdFjQL8vP+DDN26Y0NfJaJrr9S6lDDNMQMU7Rl/CaCIbJKq/WnM+STI7qM/5A=="],
+
+    "@b9g/zen": ["@b9g/zen@0.1.8", "", { "peerDependencies": { "better-sqlite3": "^11.0.0", "mysql2": "^3.0.0", "postgres": "^3.0.0", "zod": "^4.0.0" }, "optionalPeers": ["better-sqlite3", "mysql2", "postgres"] }, "sha512-GvPr2b5cjE61lWi0seIdRUv4LmidrfZl3ANIgFgIsDeN4NY6Q3ueR3FYFMnHv49FTJBqkYLfMSTtw5/zy5McYw=="],
 
     "@babel/code-frame": ["@babel/code-frame@7.29.0", "", { "dependencies": { "@babel/helper-validator-identifier": "^7.28.5", "js-tokens": "^4.0.0", "picocolors": "^1.1.1" } }, "sha512-9NhCeYjq9+3uxgdtp20LSiJXJvN0FeCtNGpJxuMFZ1Kv3cWUNb6DOhJwUvcVCzKGR66cw4njwM6hrJLqgOwbcw=="],
 
@@ -847,6 +851,8 @@
     "yargs-parser": ["yargs-parser@21.1.1", "", {}, "sha512-tVpsJW7DdjecAiFpbIB1e3qxIQsE6NoPc5/eTdrbbIC4h0LVsWhnoa3g+m2HclBIujHzsxZ4VJVA+GUuc2/LBw=="],
 
     "yocto-queue": ["yocto-queue@0.1.0", "", {}, "sha512-rVksvsnNCdJ/ohGc6xgPwyN8eheCxsiLM8mxuE/t/mOVqJewPuO1miLpTHQiRgTKCLexL4MeAFVagts7HmNZ2Q=="],
+
+    "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
 
     "@eslint-community/eslint-utils/eslint-visitor-keys": ["eslint-visitor-keys@3.4.3", "", {}, "sha512-wpc+LXeiyiisxPlEkUzU6svyS1frIO3Mgxj1fdy7Pm8Ygzguax2N3Fa/D/ag1WqbOprdI+uY6wMUl8/a2G+iag=="],
 

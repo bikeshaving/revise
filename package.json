@@ -64,6 +64,7 @@
   "devDependencies": {
     "@b9g/eslint-config": "^0.1.10",
     "@b9g/libuild": "^0.2.38",
+    "@b9g/zen": "^0.1.8",
     "@eslint/js": "^10.0.1",
     "@playwright/test": "^1.58.2",
     "@stylistic/eslint-plugin": "^5.10.0",
@@ -76,7 +77,8 @@
     "fast-check": "^4.5.3",
     "playwright-test": "^8.1.1",
     "typescript": "^5.0.0",
-    "uvu": "^0.5.6"
+    "uvu": "^0.5.6",
+    "zod": "^4.6.7"
   },
   "publishConfig": {
     "access": "public"

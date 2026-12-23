@@ -295,14 +295,22 @@ still taking part, for instance with a server which forgets clients that
 stay away too long.
 
 **A server.** [`examples/server`](examples/server) is a WebSocket server for
-one document, with a client page: new clients join from a snapshot, clients
-which reconnect are sent what they missed and resend what they made
-offline, everyone sees where the others are, and the server trims its log and forgets clients which stay away
-too long. Edits travel, and are stored, in the binary format below. The
-server keeps every edit for good, and signs checkpoints into the history
-(see Provenance, below); `/history` downloads it, and
-`bun examples/server/verify.ts http://localhost:3000` checks it. Run it with
+any number of documents, with a client page. Run it with
 `npm run example:server` and open http://localhost:3000 in several windows.
+
+- New clients join from a snapshot. Clients which reconnect are sent what
+  they missed and resend what they made offline. Everyone sees where the
+  others are.
+- Every edit is kept for good, in SQLite through
+  [ZenDB](https://github.com/bikeshaving/zen). An edit is saved before anyone
+  else sees it and before its author is told the server has it, so a server
+  which is killed loses nothing that anyone saw.
+- A snapshot saves reading the whole history again when a document is next
+  opened. The server trims its log, forgets clients which stay away too long,
+  and lets go of documents nobody has open.
+- Edits travel, and are stored, in the binary format below, and the server
+  signs checkpoints into the history (see Provenance, below).
+  `bun examples/server/verify.ts http://localhost:3000/d/demo/` checks one.
 
 ### `@b9g/revise/format.js`
 
@@ -398,7 +406,8 @@ example server does, so that the history has all of the text: a checkpoint
 says nothing about a `value` the copies started from.
 
 - `HistoryChain` — `add(messages)` appends to the history;
-  `checkpoint(time, keys)` signs it as it stands; `verify(checkpoint)`
+  `checkpoint(time, keys)` signs it as it stands; `new HistoryChain(id,
+  checkpoint)` carries on from the last one, without the messages before it; `verify(checkpoint)`
   throws unless a checkpoint is signed and matches the history so far.
 - `verifyHistory(bytes)` — Reads a stored history and checks each
   checkpoint in it. It returns the messages, the checkpoints, how many

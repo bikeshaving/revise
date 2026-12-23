@@ -9,7 +9,7 @@ import type {Browser, Page} from "@playwright/test";
 import {verifyHistory} from "../src/format.ts";
 
 const port = (Number(process.env.PORT) || 3456) + 1;
-const url = `http://localhost:${port}/`;
+const url = `http://localhost:${port}/d/demo/`;
 
 /** A client in its own browser context, as a separate person would be. */
 /** The clients opened by the current test, closed after it. */
@@ -278,10 +278,7 @@ test.describe("Collaboration server with a data file", () => {
 	test("clients carry on across a restart", async ({browser}) => {
 		test.setTimeout(90_000);
 		const restartPort = port + 50;
-		const data = join(
-			mkdtempSync(join(tmpdir(), "revise-")),
-			"document.revise",
-		);
+		const data = join(mkdtempSync(join(tmpdir(), "revise-")), "documents.db");
 		const start = () => {
 			const child = spawn(
 				"bun",
@@ -302,7 +299,7 @@ test.describe("Collaboration server with a data file", () => {
 			await expect
 				.poll(
 					async () => (await page
-						.request.get(`http://localhost:${restartPort}/state`)
+						.request.get(`http://localhost:${restartPort}/d/demo/state`)
 						.catch(() => null))?.ok() ?? false,
 					{timeout: 20_000},
 				)
@@ -313,13 +310,13 @@ test.describe("Collaboration server with a data file", () => {
 		try {
 			const a = await (await browser.newContext()).newPage();
 			await ready(a);
-			await a.goto(`http://localhost:${restartPort}/`);
+			await a.goto(`http://localhost:${restartPort}/d/demo/`);
 			await expect(a.locator("main")).toHaveAttribute("data-connected", "true");
 			await typeAt(a, 0, "before ");
 			await expect
 				.poll(
 					async () => (await (await a.request.get(
-						`http://localhost:${restartPort}/state`,
+						`http://localhost:${restartPort}/d/demo/state`,
 					)).json()).history,
 				)
 				.toBe("before ".length + 1);
@@ -343,13 +340,13 @@ test.describe("Collaboration server with a data file", () => {
 			await expect
 				.poll(
 					async () => (await (await a.request.get(
-						`http://localhost:${restartPort}/state`,
+						`http://localhost:${restartPort}/d/demo/state`,
 					)).json()).value,
 				)
 				.toBe(expected);
 			// A new client sees the same.
 			const c = await (await browser.newContext()).newPage();
-			await c.goto(`http://localhost:${restartPort}/`);
+			await c.goto(`http://localhost:${restartPort}/d/demo/`);
 			await expect(c.locator("main")).toHaveAttribute("data-connected", "true");
 			expect(await value(c)).toBe(expected);
 		} finally {

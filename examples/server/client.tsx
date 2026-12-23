@@ -117,7 +117,7 @@ class Link {
 
 	connect(): void {
 		const generation = ++this[_generation];
-		const socket = new WebSocket(`ws://${location.host}/socket`);
+		const socket = new WebSocket(new URL("socket", location.href));
 		socket.binaryType = "arraybuffer";
 		this.socket = socket;
 		socket.onopen = () => generation === this[_generation] && this.onOpen();
@@ -633,7 +633,8 @@ function *Client(this: Context) {
 					<span class="in-flight">
 						↑{link.up} ↓{link.down}
 					</span>
-					<a href="/history" class="download">Download the history</a>
+					<a href="/new">New document</a>
+					<a href="history" class="download">Download the history</a>
 					<span class="bytes">
 						Edits: {formatBytes(link.sent + link.received)}, which would be{" "}
 						{formatBytes(link.json)} as JSON

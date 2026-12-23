@@ -2,9 +2,9 @@
  * Checks a history from the collaboration server, and says what it shows:
  *
  *     bun examples/server/verify.ts history.revise
- *     bun examples/server/verify.ts http://localhost:3000
+ *     bun examples/server/verify.ts http://localhost:3000/d/demo/
  *
- * Given a server, it downloads the history and checks that the server's key
+ * Given a document's page, it downloads the history and checks that the server's key
  * signed it. It reports which edits the checkpoints cover, and how much of
  * the text arrived each way (typed, pasted and so on), as the clients said.
  */
@@ -14,7 +14,7 @@ import {verifyHistory} from "../../src/format.ts";
 
 const source = process.argv[2];
 if (!source) {
-	console.error("Usage: bun examples/server/verify.ts <file or server URL>");
+	console.error("Usage: bun examples/server/verify.ts <file or document URL>");
 	process.exit(1);
 }
 

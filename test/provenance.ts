@@ -163,4 +163,18 @@ test("records from later versions do not break a checkpoint", async () => {
 	Assert.is(verified.covered, messages.length);
 });
 
+test("a chain carries on from a checkpoint", async () => {
+	const keys = await generateCheckpointKeys();
+	const messages = typing("hello");
+	const whole = new HistoryChain("doc");
+	whole.add(messages.slice(0, 3));
+	const first = await whole.checkpoint(1000, keys);
+	whole.add(messages.slice(3));
+	const rest = new HistoryChain("doc", first);
+	Assert.is(rest.count, 3);
+	rest.add(messages.slice(3));
+	await whole.verify(await rest.checkpoint(2000, keys));
+	Assert.throws(() => new HistoryChain("other", first), /is for doc/);
+});
+
 test.run();

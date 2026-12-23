@@ -135,11 +135,21 @@ export class HistoryChain {
 	declare [_pending]: Uint8Array[];
 	declare [_last]: Promise<Uint8Array>;
 
-	constructor(document: string) {
+	/**
+	 * Given a checkpoint, the chain carries on from there, without the messages
+	 * it covers. It has to be one to trust, such as the keeper's own latest.
+	 */
+	constructor(document: string, from?: Checkpoint) {
+		if (from && from.document !== document) {
+			throw new Error(`Checkpoint is for ${from.document}, not ${document}`);
+		}
+
 		this.document = document;
-		this[_count] = 0;
+		this[_count] = from ? from.count : 0;
 		this[_pending] = [];
-		this[_last] = sha256([utf8.encode(HISTORY), text(document)]);
+		this[_last] = from
+			? Promise.resolve(from.hash.slice())
+			: sha256([utf8.encode(HISTORY), text(document)]);
 	}
 
 	/** How many messages the history has. */
