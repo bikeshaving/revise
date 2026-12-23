@@ -11,7 +11,7 @@ export {
 	MessageEncoder,
 } from "./internal/codec.js";
 export type {Checkpoint, MessageDecoderOptions} from "./internal/codec.js";
-export type {EditId, StateMessage} from "./internal/message.js";
+export type {EditId, StateMessage, StatePresence} from "./internal/message.js";
 export {
 	generateCheckpointKeys,
 	HistoryChain,

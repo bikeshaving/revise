@@ -88,7 +88,14 @@ export class EditHistory {
 	undoStack: HistoryGroup[];
 	redoStack: HistoryGroup[];
 
-	constructor() {
+	/**
+	 * The most steps to keep: the oldest are dropped to make room for new
+	 * ones, and what they did can no longer be undone.
+	 */
+	limit: number;
+
+	constructor(limit = Infinity) {
+		this.limit = limit;
 		this.current = undefined;
 		this.undoStack = [];
 		this.redoStack = [];
@@ -131,6 +138,15 @@ export class EditHistory {
 		}
 
 		this.checkpoint();
+		const excess = this.undoStack.length + 1 - this.limit;
+		if (excess > 0) {
+			this.undoStack.splice(0, excess);
+		}
+
+		if (this.limit < 1) {
+			return;
+		}
+
 		this.current = {ids: [id], edits: 1, edit, mark, skipped: false};
 	}
 
@@ -145,15 +161,16 @@ export class EditHistory {
 	/**
 	 * Undoes the latest group which `revert` can take back: its own edits at
 	 * first, then whichever revert last undid or redid them. A group with
-	 * nothing left to take back is skipped.
+	 * nothing left to take back is skipped. Returns the change, or null if
+	 * there was no such group.
 	 */
-	undo(revert: Revert): boolean {
+	undo(revert: Revert): Edit | null {
 		this.checkpoint();
 		return step(this.undoStack, this.redoStack, revert);
 	}
 
 	/** Redoes the latest undone group, like undo(). */
-	redo(revert: Revert): boolean {
+	redo(revert: Revert): Edit | null {
 		this.checkpoint();
 		return step(this.redoStack, this.undoStack, revert);
 	}
@@ -179,7 +196,7 @@ function step(
 	from: HistoryGroup[],
 	to: HistoryGroup[],
 	revert: Revert,
-): boolean {
+): Edit | null {
 	for (let group = from.pop(); group; group = from.pop()) {
 		to.push(group);
 		if (group.skipped) {
@@ -193,11 +210,11 @@ function step(
 			group.ids.push(result.id);
 			group.edit = compact(result.edit);
 			group.mark = result.mark;
-			return true;
+			return result.edit;
 		}
 
 		group.skipped = true;
 	}
 
-	return false;
+	return null;
 }

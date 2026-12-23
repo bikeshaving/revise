@@ -8,6 +8,7 @@ import {
 	createLog,
 	forgetCopy,
 	joinLog,
+	placeSelection,
 	readValue,
 	receiveMessage,
 	revertEdits,
@@ -16,8 +17,13 @@ import {
 	trimLog,
 } from "./internal/merge.js";
 import type {Log, StateSnapshot} from "./internal/merge.js";
-import {compareIds} from "./internal/message.js";
-import type {EditId, StateMessage, StateVersion} from "./internal/message.js";
+import {checkPresence, compareIds} from "./internal/message.js";
+import type {
+	EditId,
+	StateMessage,
+	StatePresence,
+	StateVersion,
+} from "./internal/message.js";
 
 const _log = Symbol.for("EditableState._log");
 const _history = Symbol.for("EditableState._history");
@@ -31,9 +37,18 @@ const _canRevertCache = Symbol.for("EditableState._canRevertCache");
 const _canRevert = Symbol.for("EditableState._canRevert");
 const _revert = Symbol.for("EditableState._revert");
 const _hint = Symbol.for("EditableState._hint");
+const _author = Symbol.for("EditableState._author");
+const _share = Symbol.for("EditableState._share");
+const _shown = Symbol.for("EditableState._shown");
+const _seq = Symbol.for("EditableState._seq");
+const _peers = Symbol.for("EditableState._peers");
+const _early = Symbol.for("EditableState._early");
+const _announce = Symbol.for("EditableState._announce");
+const _place = Symbol.for("EditableState._place");
+const _movePeers = Symbol.for("EditableState._movePeers");
 
 export type {SelectionRange};
-export type {EditId, StateMessage, StateSnapshot, StateVersion};
+export type {EditId, StateMessage, StatePresence, StateSnapshot, StateVersion};
 export {Keyer};
 export type {EditHistory, HistoryGroup};
 
@@ -115,6 +130,67 @@ export function mapSelection(
 	return {start, end, direction: selection.direction};
 }
 
+/**
+ * The caret an edit leaves: after the last thing it changed. Undefined if it
+ * changed nothing.
+ */
+function caretAfter({parts}: Edit): SelectionRange | undefined {
+	let index: number | undefined;
+	let shift = 0;
+	for (let i = 0; i < parts.length - 1; i += 3) {
+		const deleted = (parts[i + 1] as string).length;
+		const inserted = (parts[i + 2] as string).length;
+		if (deleted || inserted) {
+			index = (parts[i] as number) + shift + inserted;
+			shift += inserted - deleted;
+		}
+	}
+
+	return index === undefined
+		? undefined
+		: {start: index, end: index, direction: "none"};
+}
+
+function isSameSelection(
+	a: SelectionRange | null | undefined,
+	b: SelectionRange | null | undefined,
+): boolean {
+	return a && b
+		? a.start === b.start &&
+			a.end === b.end &&
+			(a.start === a.end || a.direction === b.direction)
+		: a === b;
+}
+
+/** Whether a copy has sent an edit since it sent a presence. */
+function isOutdated(log: Log, {id, parents}: StatePresence): boolean {
+	const latest = log.version.get(id) ?? 0;
+	// An edit's clock is greater than that of all its copy had seen before.
+	return latest > 0 && !parents.some(([clock, site]) =>
+		site === id ? clock >= latest : clock > latest);
+}
+
+/** Another copy of the document, whose selection it has shared. */
+export interface Peer {
+	/** The copy's id. */
+	id: string;
+
+	/** Whose selection it is, if the copy says. */
+	author?: string;
+
+	/** Where the selection is, in this copy's document. */
+	selection: SelectionRange;
+}
+
+/** What is known of another copy's selection. */
+interface PeerState {
+	seq: number;
+	author: string | undefined;
+
+	/** Null if it has none to show, or has left. */
+	selection: SelectionRange | null;
+}
+
 export interface EditableStateOptions {
 	value?: string;
 
@@ -128,8 +204,26 @@ export interface EditableStateOptions {
 	/** Called with the message for each local edit, to send to other copies. */
 	send?: (message: StateMessage) => void;
 
-	/** Who is editing, such as a user's id, given as `author` on each message. */
+	/**
+	 * Called when this copy's selection moves in a way the others could not
+	 * tell from its edits, to send to their `receivePresence()`. Typing moves
+	 * the caret for everyone without it.
+	 */
+	share?: (presence: StatePresence) => void;
+
+	/**
+	 * Who is editing, such as a user's id, given as `author` on each message
+	 * and presence.
+	 */
 	author?: string;
+
+	/**
+	 * The most steps of undo to keep, if not all of them. An edit which undo
+	 * could still take back cannot be trimmed from the log, here or in any
+	 * other copy, so without a limit the log of a document with undo keeps
+	 * growing. Change it later as `history.limit`.
+	 */
+	undoLimit?: number;
 
 	/**
 	 * A clock in milliseconds, such as `Date.now`, which stamps each message
@@ -231,6 +325,20 @@ export class EditableState {
 		results: Map<string, boolean>;
 	};
 
+	declare [_author]: string | undefined;
+	declare [_share]: ((presence: StatePresence) => void) | undefined;
+
+	/**
+	 * Where the other copies show this one's selection, once it has been
+	 * shared, in this copy's document: null for nowhere.
+	 */
+	declare [_shown]: SelectionRange | null | undefined;
+	declare [_seq]: number;
+	declare [_peers]: Map<string, PeerState>;
+
+	/** The latest presence from each copy which came before edits it had seen. */
+	declare [_early]: Map<string, StatePresence>;
+
 	constructor(options?: EditableStateOptions) {
 		const saved = options?.saved;
 		const snapshot = saved ? saved.snapshot : options?.snapshot;
@@ -238,7 +346,7 @@ export class EditableState {
 		this[_log] = snapshot
 			? joinLog(id, snapshot)
 			: createLog(id, options?.value ?? "");
-		this[_history] = new EditHistory();
+		this[_history] = new EditHistory(options?.undoLimit);
 		if (saved) {
 			// Steps saved with their change are exact as they were: nothing has
 			// happened since, and none of the count of outside changes, 0, either.
@@ -282,6 +390,12 @@ export class EditableState {
 
 				send(message);
 			});
+		this[_author] = author;
+		this[_share] = options?.share;
+		this[_shown] = undefined;
+		this[_seq] = 0;
+		this[_peers] = new Map();
+		this[_early] = new Map();
 		this[_foreign] = 0;
 		this[_generation] = 0;
 		this[_canRevertCache] = {generation: -1, results: new Map()};
@@ -352,6 +466,26 @@ export class EditableState {
 		return reach;
 	}
 
+	/**
+	 * The other copies which have shared a selection, and where each is now:
+	 * the selections move with the text around them, and with the edits of the
+	 * copies they belong to.
+	 */
+	get peers(): Peer[] {
+		const peers: Peer[] = [];
+		for (const [id, {author, selection}] of this[_peers]) {
+			if (selection) {
+				peers.push({
+					id,
+					...(author === undefined ? {} : {author}),
+					selection: {...selection},
+				});
+			}
+		}
+
+		return peers;
+	}
+
 	applyEdit(
 		edit: Edit,
 		options?: string | {source?: string; history?: boolean},
@@ -385,20 +519,29 @@ export class EditableState {
 		}
 
 		this[_selection] = selectionRangeFromEdit(edit);
+		this[_movePeers](edit, this.id);
 		this[_source] = source ?? null;
 	}
 
 	/**
 	 * Takes a message from another copy of the document, in any order and
-	 * more than once. Returns whether the value changed.
+	 * more than once. Returns the change to the value, or null if there was
+	 * none: the message had come before, or is waiting for one it depends on,
+	 * or others had already made its change.
 	 *
 	 * The selection moves with the text around it, instead of jumping to the
 	 * remote change, and the history keeps its place.
 	 */
-	receive(message: StateMessage): boolean {
-		const edit = receiveMessage(this[_log], message);
+	receive(message: StateMessage): Edit | null {
+		const edit = receiveMessage(this[_log], message, ({id}, change) => {
+			this[_movePeers](change, id[1]);
+		});
 		if (!edit) {
-			return false;
+			return null;
+		}
+
+		for (const presence of this[_early].values()) {
+			this[_place](presence);
 		}
 
 		// Local edits on either side of a remote edit are not grouped.
@@ -411,15 +554,64 @@ export class EditableState {
 		}
 
 		this[_source] = "remote";
-		return true;
+		return caretAfter(edit) ? edit : null;
 	}
 
 	/**
 	 * Records where the selection is, so that remote edits can move it with
-	 * the text around it. Editable calls this as the selection changes.
+	 * the text around it, and shares it with the other copies. Editable calls
+	 * this as the selection changes. Undefined shows them no selection.
 	 */
 	select(selection: SelectionRange | undefined): void {
 		this[_selection] = selection && {...selection};
+		if (selection ? !isSameSelection(selection, this[_shown]) : this[_shown]) {
+			this[_shown] = selection ? {...selection} : null;
+			this[_share]?.(this[_announce]());
+		}
+	}
+
+	/**
+	 * A copy's selection as this one knows it, this copy's own by default, to
+	 * send to a copy which has just connected. Undefined if it shows none.
+	 */
+	presence(id = this.id): StatePresence | undefined {
+		if (id === this.id) {
+			return this[_shown] ? this[_announce]() : undefined;
+		}
+
+		const peer = this[_peers].get(id);
+		return peer?.selection
+			? {
+				id,
+				seq: peer.seq,
+				parents: Array.from(this[_log].heads.values()),
+				selection: {...peer.selection},
+				...(peer.author === undefined ? {} : {author: peer.author}),
+			}
+			: undefined;
+	}
+
+	/**
+	 * Takes where another copy's selection is, in any order and more than
+	 * once: only the latest counts. One which comes before an edit its copy had
+	 * seen waits for it. Returns whether `peers` changed.
+	 */
+	receivePresence(presence: StatePresence): boolean {
+		checkPresence(presence);
+		const {id, seq, selection} = presence;
+		const peer = this[_peers].get(id);
+		const last = Math.max(peer?.seq ?? -1, this[_early].get(id)?.seq ?? -1);
+		// Anyone may say that a copy has left, by its last presence without the
+		// selection, and that it was there after all, by the presence itself.
+		if (
+			id === this.id ||
+			seq < last ||
+			(seq === last && !!selection === !!peer?.selection)
+		) {
+			return false;
+		}
+
+		return this[_place](presence);
 	}
 
 	setValue(
@@ -433,14 +625,16 @@ export class EditableState {
 	/**
 	 * Takes back the latest group of this copy's edits, leaving everyone
 	 * else's in place. Skips groups which have nothing left to take back,
-	 * such as text which someone else has since deleted.
+	 * such as text which someone else has since deleted. Returns the change to
+	 * the value, or null if there was nothing to undo.
 	 */
-	undo(): boolean {
+	undo(): Edit | null {
 		this[_generation]++;
 		return this[_history].undo((group) => this[_revert](group));
 	}
 
-	redo(): boolean {
+	/** Takes back the latest undo, in the same way. */
+	redo(): Edit | null {
 		this[_generation]++;
 		return this[_history].redo((group) => this[_revert](group));
 	}
@@ -468,13 +662,19 @@ export class EditableState {
 
 	/**
 	 * Starts over with a new value and an empty history, as a new document:
-	 * every copy must reset to the same value.
+	 * every copy must reset to the same value. Clocks start again, so messages
+	 * from before the reset must not reach a copy which has reset, nor the
+	 * other way around. Give the new document an id of its own, wherever
+	 * documents are named, with its own connections and its own history.
 	 */
 	reset(value = ""): void {
 		this[_log] = createLog(this[_log].id, value);
 		this[_generation]++;
-		this[_history] = new EditHistory();
+		this[_history] = new EditHistory(this[_history].limit);
 		this[_keyer] = new Keyer();
+		this[_shown] = undefined;
+		this[_peers].clear();
+		this[_early].clear();
 		this[_selection] = undefined;
 		this[_source] = "reset";
 	}
@@ -564,6 +764,65 @@ export class EditableState {
 	 */
 	forget(id: string): void {
 		forgetCopy(this[_log], id);
+		this[_peers].delete(id);
+		this[_early].delete(id);
+	}
+
+	/** This copy's selection as it is shown to the others, to send to them. */
+	[_announce](): StatePresence {
+		// The time, so that a copy which is resumed carries on from before.
+		this[_seq] = Math.max(this[_seq] + 1, Date.now());
+		const shown = this[_shown];
+		return {
+			id: this.id,
+			seq: this[_seq],
+			parents: Array.from(this[_log].heads.values()),
+			selection: shown ? {...shown} : null,
+			...(this[_author] === undefined ? {} : {author: this[_author]}),
+		};
+	}
+
+	/**
+	 * Puts a peer's selection where it is in this document, or keeps it until
+	 * the edits its copy had seen are here.
+	 */
+	[_place](presence: StatePresence): boolean {
+		const {id, seq, author} = presence;
+		const selection = placeSelection(this[_log], presence);
+		if (selection === undefined) {
+			this[_early].set(id, presence);
+			return false;
+		}
+
+		this[_early].delete(id);
+		const last = this[_peers].get(id);
+		// One from before the copy's latest edit here says less than the edit.
+		if (selection && last?.selection && isOutdated(this[_log], presence)) {
+			last.seq = seq;
+			return false;
+		}
+
+		this[_peers].set(id, {seq, author, selection});
+		return !isSameSelection(selection, last?.selection ?? null);
+	}
+
+	/**
+	 * Moves every selection the copies share through an edit made by `by`,
+	 * whose own goes to where the edit was, as everyone can tell it does.
+	 */
+	[_movePeers](edit: Edit, by: string): void {
+		const move = (id: string, selection: SelectionRange): SelectionRange =>
+			(id === by ? caretAfter(edit) : undefined) ??
+			mapSelection(selection, edit);
+		for (const [id, peer] of this[_peers]) {
+			if (peer.selection) {
+				peer.selection = move(id, peer.selection);
+			}
+		}
+
+		if (this[_shown]) {
+			this[_shown] = move(this.id, this[_shown]);
+		}
 	}
 
 	/**
@@ -589,6 +848,7 @@ export class EditableState {
 
 		this[_keyer].transform(edit);
 		this[_selection] = selectionRangeFromEdit(edit);
+		this[_movePeers](edit, this.id);
 		this[_source] = "history";
 		return {id: message.id, edit, mark: this[_foreign]};
 	}

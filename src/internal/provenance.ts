@@ -149,10 +149,21 @@ export class HistoryChain {
 
 	/** Adds messages to the end of the history. */
 	add(messages: StateMessage | Iterable<StateMessage>): void {
-		for (const message of Symbol.iterator in messages
-			? messages as Iterable<StateMessage>
-			: [messages as StateMessage]) {
-			const bytes = encodeMessages(message);
+		for (const {id, parents, edit, revert, time, author, source} of
+			Symbol.iterator in messages
+				? messages as Iterable<StateMessage>
+				: [messages as StateMessage]) {
+			// These fields and no others, whatever later versions add: a reader
+			// which skips what it doesn't know has to come to the same hash.
+			const bytes = encodeMessages({
+				id,
+				parents,
+				edit,
+				revert,
+				time,
+				author,
+				source,
+			});
 			this[_pending].push(u32(bytes.length), bytes);
 			this[_count]++;
 		}

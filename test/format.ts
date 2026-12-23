@@ -10,7 +10,7 @@ import {
 	MessageEncoder,
 } from "../src/format";
 import {EditableState} from "../src/state";
-import type {StateMessage} from "../src/state";
+import type {StateMessage, StatePresence} from "../src/state";
 
 const test = suite("Format");
 
@@ -435,6 +435,50 @@ test("records of unknown kinds are skipped", () => {
 		decodeMessages(
 			new Uint8Array([1, 0x60, 2, 0x80, 0x01, 0x80]),
 		), isFormatError);
+});
+
+test("a presence passes through a stream and leaves it as it was", () => {
+	const messages: StateMessage[] = [
+		{id: [1, "a"], parents: [], edit: [0, "", "x", 0]},
+		{id: [2, "a"], parents: [[1, "a"]], edit: [1, "", "y", 1]},
+		{id: [3, "b"], parents: [[2, "a"]], edit: [0, "x", "", 2]},
+	];
+	const presences: StatePresence[] = [
+		{
+			id: "a",
+			seq: 1_700_000_000_000,
+			parents: [[1, "a"]],
+			selection: {start: 1, end: 1, direction: "none"},
+		},
+		{
+			id: "watcher",
+			seq: 5,
+			parents: [[1, "a"], [7, "unheard of"]],
+			selection: {start: 3, end: 300, direction: "backward"},
+			author: "",
+		},
+		{id: "a", seq: 6, parents: [], selection: null, author: "ann"},
+	];
+	const encoder = new MessageEncoder();
+	const alone = new MessageEncoder();
+	const found: StatePresence[] = [];
+	const decoder = new MessageDecoder({
+		onPresence: (presence) => found.push(presence),
+	});
+	const decoded: StateMessage[] = [];
+	for (let i = 0; i < 3; i++) {
+		// The messages take the same bytes as with no presence among them.
+		const bytes = encoder.encode(messages[i]);
+		Assert.equal(bytes, alone.encode(messages[i]));
+		// A byte at a time, as the pieces of a stream may be.
+		for (const b of [...bytes, ...encoder.encodePresence(presences[i])]) {
+			decoded.push(...decoder.decode(new Uint8Array([b])));
+		}
+	}
+	Assert.equal(decoded.map(plain), messages.map(plain));
+	Assert.equal(found, presences);
+	Assert.throws(() =>
+		encoder.encodePresence({...presences[0], seq: -1}));
 });
 
 test.run();

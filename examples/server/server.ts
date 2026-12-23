@@ -12,6 +12,9 @@
  * The server is a copy of the document like any other. It takes each
  * client's edits and passes them on to the other clients.
  *
+ * It passes on where each client's selection is too, and tells the others when
+ * a client has left, but does not keep it.
+ *
  * It keeps two things. The history is every edit it has had, in the order
  * it got them, kept for good (in DATA, if given, as one stream of the
  * binary format, appended to as edits arrive). The state holds the
@@ -47,7 +50,12 @@ import {
 	verifyHistory,
 } from "../../src/format.ts";
 import {EditableState} from "../../src/state.ts";
-import type {EditId, StateMessage, StateVersion} from "../../src/state.ts";
+import type {
+	EditId,
+	StateMessage,
+	StatePresence,
+	StateVersion,
+} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
 
@@ -63,7 +71,7 @@ const inHistory = new Set<string>();
 const keyOf = ({id}: StateMessage) => id[0] + "@" + id[1];
 
 function rebuild(): EditableState {
-	const state = new EditableState({id: "server", value: START});
+	const state = new EditableState({id: "server"});
 	for (const message of history) {
 		state.receive(message);
 	}
@@ -187,6 +195,20 @@ setInterval(async () => {
 	}
 }, CHECKPOINT);
 
+if (!history.length) {
+	// The text to begin with is an edit too, so that the history has it all.
+	new EditableState({
+		id: "server",
+		now: Date.now,
+		send(message) {
+			history.push(message);
+			inHistory.add(keyOf(message));
+			store(file.encode(message));
+			chain.add(message);
+		},
+	}).setValue(START, "start");
+}
+
 let state = rebuild();
 
 /**
@@ -207,6 +229,9 @@ interface Connection {
 	id?: string;
 	encoder: MessageEncoder;
 	decoder: MessageDecoder;
+
+	/** Presences to pass on, once the edits which came with them have been. */
+	presences: StatePresence[];
 }
 
 type Socket = ServerWebSocket<Connection>;
@@ -216,9 +241,35 @@ function send(socket: Socket, data: ToClient): void {
 	socket.send(JSON.stringify(data));
 }
 
+/** Tells every other client where a client's selection is. */
+function sendPresence(presence: StatePresence): void {
+	for (const socket of sockets) {
+		if (socket.data.id && socket.data.id !== presence.id) {
+			socket.send(socket.data.encoder.encodePresence(presence));
+		}
+	}
+}
+
+/** Takes the presence of a client, which speaks only for itself. */
+function onPresence(socket: Socket, presence: StatePresence): void {
+	if (presence.id === socket.data.id) {
+		state.receivePresence(presence);
+		socket.data.presences.push(presence);
+	}
+}
+
 function sendMessages(socket: Socket, messages: StateMessage[]): void {
 	if (messages.length) {
 		socket.send(socket.data.encoder.encode(messages));
+	}
+}
+
+/** Tells a client which has just connected where the others are. */
+function sendPresences(socket: Socket): void {
+	for (const {id} of state.peers) {
+		if (id !== socket.data.id) {
+			socket.send(socket.data.encoder.encodePresence(state.presence(id)!));
+		}
 	}
 }
 
@@ -268,6 +319,10 @@ function onEdits(socket: Socket, bytes: Uint8Array): void {
 				}
 			}
 		}
+
+		for (const presence of socket.data.presences.splice(0)) {
+			sendPresence(presence);
+		}
 	}
 }
 
@@ -294,6 +349,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 				// The new client has whatever the snapshot has.
 				versions.set(id, state.version);
 				send(socket, {type: "welcome", id, snapshot: state.snapshot()});
+				sendPresences(socket);
 				return;
 			}
 
@@ -302,7 +358,11 @@ function onMessage(socket: Socket, data: ToServer): void {
 			// seen, so the state needs everything it had not seen.
 			const version = data.version ?? {};
 			if (!includes(version, state.trimmed)) {
+				const last = state;
 				state = rebuild();
+				for (const {id} of last.peers) {
+					state.receivePresence(last.presence(id)!);
+				}
 				// The new state has heard from every client in the history,
 				// including ones the server had stopped waiting for.
 				for (const message of history) {
@@ -322,6 +382,7 @@ function onMessage(socket: Socket, data: ToServer): void {
 				socket,
 				history.filter((message) => !covers(version, message.id)),
 			);
+			sendPresences(socket);
 			return;
 		}
 
@@ -357,7 +418,11 @@ const server = Bun.serve<Connection>({
 		const {pathname} = new URL(request.url);
 		if (pathname === "/socket") {
 			return server.upgrade(request, {
-				data: {encoder: new MessageEncoder(), decoder: new MessageDecoder()},
+				data: {
+					encoder: new MessageEncoder(),
+					decoder: new MessageDecoder(),
+					presences: [],
+				},
 			})
 				? undefined
 				: new Response("Expected a WebSocket", {status: 400});
@@ -396,6 +461,9 @@ const server = Bun.serve<Connection>({
 		sendPings: true,
 		open(socket) {
 			sockets.add(socket);
+			socket.data.decoder = new MessageDecoder({
+				onPresence: (presence) => onPresence(socket, presence),
+			});
 		},
 		message(socket, data) {
 			if (typeof data === "string") {
@@ -416,6 +484,13 @@ const server = Bun.serve<Connection>({
 			sockets.delete(socket);
 			if (socket.data.id) {
 				away.set(socket.data.id, Date.now());
+				const presence = state.presence(socket.data.id);
+				if (presence) {
+					// It has left: the same presence, with no selection.
+					const left = {...presence, selection: null};
+					state.receivePresence(left);
+					sendPresence(left);
+				}
 			}
 		},
 	},

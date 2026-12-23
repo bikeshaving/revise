@@ -229,6 +229,32 @@ test.describe("Collaboration server", () => {
 			.toBe(true);
 	});
 
+	test("each client sees where the others are", async ({browser}) => {
+		const a = await client(browser);
+		const b = await client(browser);
+		const name = await a.locator("header strong").innerText();
+		const caret = b.locator(`.caret[data-peer="${name}"]`);
+		await typeAt(a, 0, "here");
+		await expect(caret).toHaveCount(1);
+		const x = async () => (await caret.boundingBox())!.x;
+		const start = await x();
+		await a.keyboard.type("!!");
+		await expect.poll(x).toBeGreaterThan(start);
+		// It moves with the text which someone else puts before it.
+		const typed = await x();
+		await typeAt(b, 0, ">>> ");
+		await expect.poll(x).toBeGreaterThan(typed);
+		await a.keyboard.press("Shift+ArrowLeft");
+		await expect(b.locator(`.range[data-peer="${name}"]`)).toHaveCount(1);
+		// Someone who joins later sees it too, until it leaves.
+		const c = await client(browser);
+		await expect(c.locator(`.caret[data-peer="${name}"]`)).toHaveCount(1);
+		await a.getByRole("button", {name: "Go offline"}).click();
+		await expect(caret).toHaveCount(0);
+		await a.getByRole("button", {name: "Go online"}).click();
+		await expect(caret).toHaveCount(1);
+	});
+
 	test("a frozen connection is noticed and replaced", async ({browser}) => {
 		const a = await client(browser);
 		const b = await client(browser);
@@ -296,7 +322,7 @@ test.describe("Collaboration server with a data file", () => {
 						`http://localhost:${restartPort}/state`,
 					)).json()).history,
 				)
-				.toBe("before ".length);
+				.toBe("before ".length + 1);
 			server.kill();
 			await expect(a.locator("main")).toHaveAttribute(
 				"data-connected",

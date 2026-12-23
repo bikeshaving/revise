@@ -11,6 +11,7 @@ import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable, EditableState} from "@b9g/crankeditable";
+import type {ContentAreaElement} from "@b9g/revise/contentarea.js";
 import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
 import type {StateMessage, StateVersion} from "@b9g/revise/state.js";
 
@@ -235,6 +236,143 @@ function formatBytes(bytes: number): string {
 	return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} kB`;
 }
 
+/** A box to draw over the text, relative to it. */
+interface Mark {
+	kind: "caret" | "range";
+	id: string;
+	left: number;
+	top: number;
+	width: number;
+	height: number;
+}
+
+/** The rectangle of the caret at an index: an edge of a character beside it. */
+function caretRect(
+	area: ContentAreaElement,
+	index: number,
+): {left: number; top: number; height: number} | undefined {
+	const [node, offset] = area.nodeOffsetAt(index);
+	if (!node) {
+		return undefined;
+	}
+
+	const range = document.createRange();
+	range.setStart(node, offset);
+	range.collapse(true);
+	let rect: DOMRect | undefined = range.getClientRects()[0];
+	if (!rect) {
+		// An empty line has no text to measure.
+		const child = node.childNodes[offset] ?? node;
+		const element = child instanceof Element ? child : child.parentElement;
+		rect = element?.getBoundingClientRect();
+	}
+
+	return rect && {left: rect.left, top: rect.top, height: rect.height};
+}
+
+/** Where to draw the selections of the others, relative to `origin`. */
+function marksOf(
+	state: EditableState,
+	area: ContentAreaElement,
+	origin: DOMRect,
+): Mark[] {
+	const marks: Mark[] = [];
+	for (const {id, selection: {start, end, direction}} of state.peers) {
+		if (start !== end) {
+			const range = document.createRange();
+			const [startNode, startOffset] = area.nodeOffsetAt(start);
+			const [endNode, endOffset] = area.nodeOffsetAt(end);
+			if (startNode && endNode) {
+				range.setStart(startNode, startOffset);
+				range.setEnd(endNode, endOffset);
+				for (const {left, top, width, height} of range.getClientRects()) {
+					marks.push({
+						kind: "range",
+						id,
+						left: left - origin.left,
+						top: top - origin.top,
+						width,
+						height,
+					});
+				}
+			}
+		}
+
+		const rect = caretRect(area, direction === "backward" ? start : end);
+		if (rect) {
+			marks.push({
+				kind: "caret",
+				id,
+				left: rect.left - origin.left,
+				top: rect.top - origin.top,
+				width: 2,
+				height: rect.height,
+			});
+		}
+	}
+
+	return marks;
+}
+
+/** A color for a copy, the same wherever it is shown. */
+function colorOf(id: string): string {
+	let hash = 0;
+	for (const char of id) {
+		hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
+	}
+
+	return `hsl(${hash % 360} 70% 42%)`;
+}
+
+/**
+ * The carets and selections of the others, drawn over the editor beside it.
+ * Where they go is measured once the text is in the page.
+ */
+function *Peers(
+	this: Context<{state: EditableState}>,
+	{state}: {state: EditableState},
+) {
+	let marks: Mark[] = [];
+	const onresize = () => this.refresh();
+	window.addEventListener("resize", onresize);
+	this.cleanup(() => window.removeEventListener("resize", onresize));
+	for ({state} of this) {
+		this.after((el: HTMLElement) => {
+			const area =
+				el.parentElement?.querySelector<ContentAreaElement>("content-area");
+			if (!area) {
+				return;
+			}
+
+			const next = marksOf(state, area, el.getBoundingClientRect());
+			if (JSON.stringify(next) !== JSON.stringify(marks)) {
+				this.refresh(() => {
+					marks = next;
+				});
+			}
+		});
+		yield (
+			<div class="peers" aria-hidden="true">
+				{marks.map(({kind, id, left, top, width, height}) => (
+					<div
+						class={kind}
+						data-peer={id}
+						style={{
+							left: `${left}px`,
+							top: `${top}px`,
+							width: `${width}px`,
+							height: `${height}px`,
+							background: colorOf(id),
+						}}
+					>
+						{kind === "caret" && <span>{id}</span>}
+					</div>
+				))}
+			</div>
+		);
+	}
+}
+
 function *Client(this: Context) {
 	let state: EditableState | undefined;
 	let id: string | undefined;
@@ -253,6 +391,14 @@ function *Client(this: Context) {
 	/** The streams of edits each way, which start afresh with each connection. */
 	let encoder = new MessageEncoder();
 	let decoder = new MessageDecoder();
+
+	/** Shows the others nowhere, until the server says where they are. */
+	const clearPeers = (): void => {
+		for (const {id} of state?.peers ?? []) {
+			state!.receivePresence({...state!.presence(id)!, selection: null});
+		}
+	};
+
 	const sendEdits = (messages: StateMessage[]): void => {
 		if (messages.length) {
 			link.send(encoder.encode(messages));
@@ -309,11 +455,20 @@ function *Client(this: Context) {
 								sendEdits([message]);
 							}
 						},
+						share(presence) {
+							if (welcomed) {
+								link.send(encoder.encodePresence(presence));
+							}
+						},
 					});
 				} else {
 					// What this client missed follows the welcome.
 					confirm(data.version);
 					sendEdits(unconfirmed);
+					const presence = state?.presence();
+					if (presence) {
+						link.send(encoder.encodePresence(presence));
+					}
 				}
 				break;
 			case "version":
@@ -341,7 +496,9 @@ function *Client(this: Context) {
 	link.onOpen = () => this.refresh(() => {
 		heard = Date.now();
 		encoder = new MessageEncoder();
-		decoder = new MessageDecoder();
+		decoder = new MessageDecoder({
+			onPresence: (presence) => state?.receivePresence(presence),
+		});
 		link.send({
 			type: "hello",
 			protocol: PROTOCOL,
@@ -352,6 +509,7 @@ function *Client(this: Context) {
 	});
 	link.onClose = () => {
 		welcomed = false;
+		clearPeers();
 		reconnect();
 	};
 	link.onChange = () => this.refresh();
@@ -483,11 +641,14 @@ function *Client(this: Context) {
 				</fieldset>
 				{state
 					? (
-						<Editable state={state} onstatechange={() => this.refresh()}>
-							<div class="editable" contenteditable="true" spellcheck={false}>
-								{state.value}
-							</div>
-						</Editable>
+						<div class="document">
+							<Editable state={state} onstatechange={() => this.refresh()}>
+								<div class="editable" contenteditable="true" spellcheck={false}>
+									{state.value}
+								</div>
+							</Editable>
+							<Peers state={state} />
+						</div>
 					)
 					: (
 						<p>Connecting…</p>

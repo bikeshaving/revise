@@ -169,8 +169,23 @@ their own.
   Every later message from that copy gets this value as `author`.
 - **PADDING (k = 2):** reserved for padding, such as making sealed chunks
   the same size. Readers skip it.
-- **PRESENCE (k = 3):** reserved for cursors and selections, which are sent
-  but not kept.
+- **PRESENCE (k = 3):** where a copy's caret or selection is, to show to
+  others. It is sent but not kept: a stored history has none. The payload is:
+  - the copy whose selection it is, as a copy reference;
+  - a sequence number, as a uint, greater than that of every earlier
+    presence from the copy;
+  - the latest edits the copy had seen, as ids, which say what document the
+    selection's indexes are for;
+  - a uint: 0 for no selection, which is all a copy that has left has, or 1,
+    2 or 3 for a selection with no direction, a forward one or a backward one;
+  - if it is not 0, the start of the selection, then its length, as uints;
+  - the author as a text, or nothing if it is not given.
+
+  A presence leaves the context as it was. A new copy that it names does not
+  join the copy table, and has a `named` of 0 within it.
+
+  A copy's edits move its selection too, to just after the last change of the
+  edit. An encoder need not send a presence that says only that.
 - **SOURCE (k = 4):** sets how a copy's edits came about, such as `type`,
   `paste`, `drop`, `cut`, `compose` (an input method) or `replace`
   (autocorrect). The payload is laid out as AUTHOR's, and every later
@@ -190,7 +205,10 @@ their own.
 Time, author and source are claims made by whoever sent the message, and
 nothing checks them. Checkpoints are what a server vouches for.
 
-Kinds 6 to 31 are reserved for later versions.
+Kinds 6 to 31 are reserved for later versions. They must leave alone the
+parts of the context described here, as PRESENCE does: a reader that skips one
+has to read the rest of the stream the same way. In particular, a copy that
+one of them names does not join the copy table.
 
 ### Extending the format
 
@@ -219,10 +237,22 @@ integers, and `str(s)` is `u32(length of s in UTF-8 bytes) ‖ s`.
   Each `mᵢ` is the message encoded as a stream of its own, which is its one
   canonical encoding, including the records it needs for its time, author
   and source.
+- Those are the only fields a checkpoint of this kind ever covers. If a later
+  version gives messages another field, `mᵢ` leaves it out, and a new record
+  kind vouches for it. So a reader that skips records it doesn't know still
+  comes to the same hash, and never takes an honest history for a changed
+  one. It also means that a good checkpoint says nothing about records of
+  unknown kinds.
 - The signature is ECDSA on P-256 with SHA-256, in the 64-byte form
   `r ‖ s`, over:
   `"revise/checkpoint/1" ‖ str(document) ‖ u64(count) ‖ u64(time) ‖ h`.
   The key is the 65-byte uncompressed public key.
+
+The history of a document should hold all of its text. It starts from an empty
+document, and any text to begin with is its first message; otherwise the
+checkpoints say nothing about that text. A document that is reset to other
+text is a new document, with an id and a history of its own, since the clocks
+of its messages start again.
 
 To check a history, recompute the chain at each checkpoint, check that the
 count matches the messages so far, check each signature, and check that

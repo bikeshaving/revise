@@ -145,10 +145,10 @@ export function *Editable(this: Context<EditableProps>, {
 		let handled = false;
 		if (kev.key === "z" || kev.key === "Z") {
 			kev.preventDefault();
-			handled = kev.shiftKey ? state.redo() : state.undo();
+			handled = !!(kev.shiftKey ? state.redo() : state.undo());
 		} else if (kev.key === "y" && kev.ctrlKey && !kev.metaKey) {
 			kev.preventDefault();
-			handled = state.redo();
+			handled = !!state.redo();
 		}
 
 		if (handled) {

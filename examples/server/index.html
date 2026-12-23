@@ -55,6 +55,31 @@
 				min-height: 8rem;
 				outline: none;
 			}
+			.document {
+				position: relative;
+			}
+			.peers {
+				position: absolute;
+				inset: 0;
+				pointer-events: none;
+			}
+			.peers > div {
+				position: absolute;
+			}
+			.peers .range {
+				opacity: 0.2;
+			}
+			.peers span {
+				position: absolute;
+				bottom: 100%;
+				left: 0;
+				padding: 0 4px;
+				border-radius: 3px 3px 3px 0;
+				background: inherit;
+				color: white;
+				font: 11px/1.4 system-ui, sans-serif;
+				white-space: nowrap;
+			}
 			.editable:focus {
 				border-color: #4b8bf5;
 			}

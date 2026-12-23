@@ -69,7 +69,7 @@ for (const line of lines) {
 Undo/redo is built in:
 
 ```js
-state.undo(); // returns true if there was something to undo
+state.undo(); // returns the Edit it made, or null if there was nothing to undo
 state.redo();
 state.checkpoint(); // break the current edit group (e.g. on cursor move)
 ```
@@ -135,12 +135,15 @@ together value, keyer, history, and selection.
 - `selection: SelectionRange | undefined` — Selection computed from the last edit.
 - `applyEdit(edit, options?): void` — Apply an edit, updating value/keyer/history/selection.
 - `setValue(newValue, options?): void` — Set a new value by diffing against the current value.
-- `undo(): boolean` — Undo the last edit group.
-- `redo(): boolean` — Redo the last undone edit group.
+- `undo(): Edit | null` — Undo the last edit group. Returns the change it
+  made, for moving marks of your own, or null if there was nothing to undo.
+- `redo(): Edit | null` — Redo the last undone edit group, likewise.
 - `canUndo(): boolean`
 - `canRedo(): boolean`
 - `checkpoint(): void` — Break the current edit group.
 - `reset(value?): void` — Reset all state.
+- `undoLimit: number` — An option: the most steps of undo to keep. All of
+  them, unless given. Change it later as `history.limit`.
 
 **`Keyer`** — Assigns stable integer keys to text positions and keeps them in
 sync as edits are applied. An `EditableState` has one; make your own if you
@@ -178,8 +181,8 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   `now()`, such as `Date.now`. Both are off unless given. Keystroke timing
   is good evidence of how a document was written, and also says a good deal
   about who is typing.
-- `receive(message): boolean` — Apply an edit from another copy. Returns
-  whether the value changed. The selection moves with the text around it
+- `receive(message): Edit | null` — Apply an edit from another copy. Returns
+  the change it made to this one, or null if it made none. The selection moves with the text around it
   instead of jumping to the remote change.
 - `select(selection)` — Record where the selection is, so that remote edits
   move it from there. `Editable` from `@b9g/crankeditable` does this for
@@ -191,7 +194,9 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   the revert. A group with nothing left to undo, such as text someone else
   has since deleted, is skipped.
 - `reset(value)` starts a new document, so every copy must reset to the same
-  value.
+  value. Clocks start again, so messages from before must not reach a copy
+  which has reset. Where documents have ids, give the new one its own, along
+  with its own connections and its own history.
 
 A `StateMessage` is `{id, parents, edit}`: the id of the edit, the ids of
 the latest edits its author had seen, and the parts of a plain `Edit`. A
@@ -204,6 +209,43 @@ throws for a message which breaks this. A message may also carry `time`,
 `drop`, `cut`, `compose` or `replace`, from the browser's input events.
 Copies pass these on without checking or keeping them.
 
+**Presence.** Copies can show where each other's carets and selections are.
+Selections are sent beside the edits, and are not part of the document or
+its history:
+
+```js
+const state = new EditableState({
+  id: "alice",
+  send: (message) => socket.send(JSON.stringify({message})),
+  share: (presence) => socket.send(JSON.stringify({presence})),
+});
+
+socket.onmessage = (event) => {
+  const {message, presence} = JSON.parse(event.data);
+  if (message) state.receive(message);
+  if (presence) state.receivePresence(presence);
+  // Draw state.peers over the text.
+};
+```
+
+- `share: (presence) => void` — An option, called when this copy's selection
+  moves, as `select()` records it. Typing moves the caret in every copy
+  without it, so it is not called for each keystroke.
+- `peers: Peer[]` — The other copies which show a selection, as `{id,
+  author?, selection}`. Each selection is in this copy's text, and moves with
+  it as edits arrive.
+- `receivePresence(presence): boolean` — Take a presence from another copy.
+  Returns whether `peers` changed. A selection is for the text its copy had, so
+  it is placed among the edits that copy had not seen, and one which
+  comes before edits it needs waits for them.
+- `presence(id?)` — The presence of this copy, or of another by its id, to
+  send to a copy which has just connected.
+- `select(undefined)` shows the others no selection.
+
+When a copy disconnects, whoever notices tells the others, by sending its last
+presence with no selection: `{...state.presence(id), selection: null}`. Names
+and colors are up to you: look them up by `id` or `author`.
+
 **Trimming and joining.** A state keeps a log of edits so that it can place
 edits which arrive late, and undo old ones. Once no message still to come
 can be concurrent with the start of the log, and no copy's undo can still
@@ -213,7 +255,8 @@ reach it, that part can go:
   which this one has, such as `{alice: 12, bob: 9}`. Safe to send as JSON.
 - `trim(versions?): number` — Discards the start of the log which every
   other copy is known to have, and which undo and redo can no longer take
-  back, and returns how many edits it discarded. `versions` maps each other
+  back, and returns how many edits it discarded. Undo keeps every step unless
+  `undoLimit` says otherwise, and then little can go while people edit. `versions` maps each other
   copy's id to a version it reported, which may be out of date. A copy which
   has sent this one an edit needs no report; the latest edit received from it
   says what it had seen. Every copy of the document must be accounted for one
@@ -254,7 +297,7 @@ stay away too long.
 **A server.** [`examples/server`](examples/server) is a WebSocket server for
 one document, with a client page: new clients join from a snapshot, clients
 which reconnect are sent what they missed and resend what they made
-offline, and the server trims its log and forgets clients which stay away
+offline, everyone sees where the others are, and the server trims its log and forgets clients which stay away
 too long. Edits travel, and are stored, in the binary format below. The
 server keeps every edit for good, and signs checkpoints into the history
 (see Provenance, below); `/history` downloads it, and
@@ -311,6 +354,9 @@ socket.onmessage = (event) => {
 - `encoder.encodeCheckpoint(checkpoint)` writes a checkpoint into a stream,
   and `new MessageDecoder({onCheckpoint})` calls `onCheckpoint(checkpoint,
   messagesBefore)` for each one it reads. Readers without it skip them.
+- `encoder.encodePresence(presence)` and `new MessageDecoder({onPresence})`
+  do the same for presences, in about 20 bytes each. Send them on a
+  connection, and leave them out of a stored history.
 
 #### Provenance
 
@@ -346,6 +392,10 @@ file.write(encoder.encodeCheckpoint(checkpoint));
 // Anyone with the history: check every checkpoint against it.
 const {messages, checkpoints, covered} = await verifyHistory(bytes);
 ```
+
+Start the document empty and make any initial text its first edit, as the
+example server does, so that the history has all of the text: a checkpoint
+says nothing about a `value` the copies started from.
 
 - `HistoryChain` — `add(messages)` appends to the history;
   `checkpoint(time, keys)` signs it as it stands; `verify(checkpoint)`

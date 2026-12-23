@@ -1,4 +1,10 @@
-import {consolidate, erase, factor, synthesize} from "./internal/parts.js";
+import {
+	consolidate,
+	detach,
+	erase,
+	factor,
+	synthesize,
+} from "./internal/parts.js";
 import * as S from "./internal/subseq.js";
 
 export * as Subseq from "./internal/subseq.js";
@@ -162,7 +168,9 @@ export class Edit {
 					S.pushSegment(deleteSeq, value.length - index, false);
 				}
 
-				return new Edit(synthesize(insertSeq, inserted, deleteSeq, deleted));
+				return new Edit(
+					synthesize(insertSeq, detach(inserted), deleteSeq, detach(deleted)),
+				);
 			},
 		};
 	}
@@ -353,7 +361,7 @@ export class Edit {
 	 *
 	 * This is correct for two parties, such as a client and a server which
 	 * orders every edit. It is not enough for three or more peers which
-	 * exchange edits directly; use Replica for that.
+	 * exchange edits directly; use EditableState for that.
 	 */
 	transform(that: Edit): [Edit, Edit] {
 		const [insertSeqL, insertedL, deleteSeqL, deletedL] = factor(this);

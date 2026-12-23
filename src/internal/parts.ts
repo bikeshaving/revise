@@ -2,6 +2,16 @@ import type {Edit} from "../edit.js";
 import * as S from "./subseq.js";
 import type {Subseq} from "./subseq.js";
 
+/**
+ * The same text, sharing nothing with any other string. Engines make a slice
+ * of a string point into it, which keeps the whole of it alive: an edit made
+ * of slices of a document would hold on to the document. Some engines copy
+ * short slices, and some do not.
+ */
+export function detach(text: string): string {
+	return text.length > 1 ? JSON.parse(JSON.stringify(text)) : text;
+}
+
 /** The parts of the edit which `factor` takes apart into these. */
 export function synthesize(
 	insertSeq: Subseq,

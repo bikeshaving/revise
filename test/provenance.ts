@@ -143,4 +143,24 @@ test("a history kept as a stream checks out", async () => {
 	);
 });
 
+test("records from later versions do not break a checkpoint", async () => {
+	const keys = await generateCheckpointKeys();
+	const messages = typing("hello");
+	const chain = new HistoryChain("doc");
+	// A later version may give messages fields which this one doesn't know.
+	chain.add(
+		messages.map((message) => ({...message, device: "phone"}) as StateMessage),
+	);
+	const encoder = new MessageEncoder();
+	const parts: Uint8Array[] = [];
+	for (const message of messages) {
+		// Here such a field is a record of kind 9.
+		parts.push(encoder.encode(message), new Uint8Array([0x69, 2, 1, 7]));
+	}
+
+	parts.push(encoder.encodeCheckpoint(await chain.checkpoint(1000, keys)));
+	const verified = await verifyHistory(joined(parts));
+	Assert.is(verified.covered, messages.length);
+});
+
 test.run();

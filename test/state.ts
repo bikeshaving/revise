@@ -7,7 +7,11 @@ import {
 	mapSelection,
 	selectionRangeFromEdit,
 } from "../src/state.js";
-import type {StateMessage} from "../src/state.js";
+import type {
+	SelectionRange,
+	StateMessage,
+	StatePresence,
+} from "../src/state.js";
 
 /****************************************/
 /** * selectionRangeFromEdit tests     ***/
@@ -184,13 +188,13 @@ stateTest("setValue passes source", () => {
 stateTest("undo reverses edit", () => {
 	const state = new EditableState({value: "hello"});
 	state.applyEdit(Edit.diff("hello", "hello world"));
-	Assert.is(state.undo(), true);
+	Assert.equal(state.undo()!.parts, [5, " world", "", 11]);
 	Assert.is(state.value, "hello");
 });
 
-stateTest("undo returns false when nothing to undo", () => {
+stateTest("undo returns null when nothing to undo", () => {
 	const state = new EditableState({value: "hello"});
-	Assert.is(state.undo(), false);
+	Assert.is(state.undo(), null);
 });
 
 stateTest("undo sets source to 'history'", () => {
@@ -221,13 +225,13 @@ stateTest("redo re-applies edit", () => {
 	const state = new EditableState({value: "hello"});
 	state.applyEdit(Edit.diff("hello", "hello world"));
 	state.undo();
-	Assert.is(state.redo(), true);
+	Assert.equal(state.redo()!.parts, [5, "", " world", 5]);
 	Assert.is(state.value, "hello world");
 });
 
-stateTest("redo returns false when nothing to redo", () => {
+stateTest("redo returns null when nothing to redo", () => {
 	const state = new EditableState({value: "hello"});
-	Assert.is(state.redo(), false);
+	Assert.is(state.redo(), null);
 });
 
 stateTest("redo sets source to 'history'", () => {
@@ -793,7 +797,7 @@ collabTest("alone, undo and redo step through the values like a stack", () => {
 			} else if (roll < 0.8) {
 				const value = state.value;
 				Assert.is(state.canUndo(), undos.length > 0, where);
-				Assert.is(state.undo(), undos.length > 0, where);
+				Assert.is(state.undo() !== null, undos.length > 0, where);
 				if (undos.length) {
 					redos.push(value);
 					Assert.is(state.value, undos.pop(), where);
@@ -801,7 +805,7 @@ collabTest("alone, undo and redo step through the values like a stack", () => {
 			} else {
 				const value = state.value;
 				Assert.is(state.canRedo(), redos.length > 0, where);
-				Assert.is(state.redo(), redos.length > 0, where);
+				Assert.is(state.redo() !== null, redos.length > 0, where);
 				if (redos.length) {
 					undos.push(value);
 					Assert.is(state.value, redos.pop(), where);
@@ -945,6 +949,256 @@ collabTest("messages carry their author, source and time when asked", () => {
 		"parents",
 		"source",
 	]);
+});
+
+collabTest("undo, redo and receive return the change they made", () => {
+	const sent: StateMessage[] = [];
+	const send = (message: StateMessage) => sent.push(message);
+	const a = new EditableState({value: "hello", id: "a", send});
+	const b = new EditableState({value: "hello", id: "b"});
+	a.applyEdit(new Edit([5, "", "!", 5]));
+	Assert.equal(b.receive(sent[0])!.parts, [5, "", "!", 5]);
+	// It had come already.
+	Assert.is(b.receive(sent[0]), null);
+	Assert.equal(a.undo()!.parts, [5, "!", "", 6]);
+	Assert.is(a.undo(), null);
+	Assert.equal(a.redo()!.parts, [5, "", "!", 5]);
+	Assert.is(a.redo(), null);
+});
+
+collabTest("receive returns null when the change was already made", () => {
+	const sent: StateMessage[] = [];
+	const send = (message: StateMessage) => sent.push(message);
+	const a = new EditableState({value: "ab", id: "a", send});
+	const b = new EditableState({value: "ab", id: "b"});
+	a.applyEdit(new Edit([0, "a", "", 2]));
+	b.applyEdit(new Edit([0, "a", "", 2]));
+	Assert.is(b.receive(sent[0]), null);
+	Assert.is(b.value, "b");
+});
+
+collabTest("undoLimit drops the oldest steps, and lets trim go on", () => {
+	const state = new EditableState({undoLimit: 2});
+	for (const char of "abcde") {
+		const {length} = state.value;
+		state.applyEdit(new Edit([length, "", char, length]));
+		state.checkpoint();
+	}
+	Assert.is(state.trim(), 3);
+	Assert.ok(state.undo());
+	Assert.ok(state.undo());
+	Assert.not.ok(state.undo());
+	Assert.is(state.value, "abc");
+	Assert.ok(state.redo());
+	Assert.is(state.value, "abcd");
+
+	const none = new EditableState({undoLimit: 0});
+	none.applyEdit(new Edit([0, "", "x", 0]));
+	Assert.not.ok(none.canUndo());
+	Assert.not.ok(none.undo());
+	Assert.is(none.trim(), 1);
+});
+
+collabTest("a long run of undo between two busy copies stays fast", () => {
+	// Each undo once rebuilt the document from the log: about 3 s for this.
+	const {states, sync} = network("line\n".repeat(2000), ["a", "b"]);
+	for (let i = 0; i < 400; i++) {
+		for (const state of states) {
+			const {length} = state.value;
+			state.checkpoint();
+			state.applyEdit(new Edit([(i * 97) % length, "", "abc", length]));
+		}
+		sync();
+	}
+	const [a, b] = states;
+	const before = b.value;
+	const start = performance.now();
+	for (let i = 0; i < 400; i++) Assert.ok(a.undo());
+	for (let i = 0; i < 400; i++) Assert.ok(a.redo());
+	sync();
+	Assert.ok(performance.now() - start < 1500);
+	Assert.is(a.value, before);
+	Assert.is(b.value, before);
+});
+
+// --- presence ---
+
+type Sent = {message: StateMessage} | {presence: StatePresence};
+
+/** Copies whose edits and presences wait in one queue, in the order sent. */
+function company(
+	value: string,
+	ids: string[],
+): {
+	states: EditableState[];
+	queues: Sent[][];
+	deliver(i: number, count?: number): void;
+	sync(): void;
+	shared(): number;
+} {
+	const queues = ids.map((): Sent[] => []);
+	let shared = 0;
+	const states = ids.map((id, i) => {
+		const post = (sent: Sent) => {
+			for (let j = 0; j < ids.length; j++) {
+				if (j !== i) queues[j].push(structuredClone(sent));
+			}
+		};
+		return new EditableState({
+			id,
+			value,
+			author: "user " + id,
+			send: (message) => post({message}),
+			share: (presence) => {
+				shared++;
+				post({presence});
+			},
+		});
+	});
+	const deliver = (i: number, count = Infinity) => {
+		for (const sent of queues[i].splice(0, count)) {
+			if ("message" in sent) states[i].receive(sent.message);
+			else states[i].receivePresence(sent.presence);
+		}
+	};
+	return {
+		states,
+		queues,
+		deliver,
+		sync: () => states.forEach((_, i) => deliver(i)),
+		shared: () => shared,
+	};
+}
+
+const at = (start: number, end = start): SelectionRange => ({
+	start,
+	end,
+	direction: start === end ? "none" : "forward",
+});
+
+collabTest(
+	"a selection shows in the other copies and moves with the text",
+	() => {
+		const {states: [a, b], sync} = company("hello world", ["a", "b"]);
+		a.select(at(6, 11));
+		sync();
+		Assert.equal(b.peers, [{id: "a", author: "user a", selection: at(6, 11)}]);
+		Assert.equal(a.peers, []);
+		b.applyEdit(new Edit([0, "", ">> ", 11]));
+		Assert.equal(b.peers[0].selection, at(9, 14));
+		a.select(undefined);
+		sync();
+		Assert.equal(b.peers, []);
+	},
+);
+
+collabTest("a selection is placed among edits its copy had not seen", () => {
+	const {states: [a, b], sync} = company("hello world", ["a", "b"]);
+	b.applyEdit(new Edit([0, "", ">> ", 11]));
+	b.applyEdit(new Edit([3, "hello ", "", 14]));
+	a.select(at(8));
+	sync();
+	Assert.is(b.value, ">> world");
+	Assert.equal(b.peers[0].selection, at(5));
+	Assert.equal(a.selection, at(5));
+});
+
+collabTest("typing moves the caret for everyone without a presence", () => {
+	const {states: [a, b], sync, shared} = company("ab", ["a", "b"]);
+	a.select(at(1));
+	for (const [i, char] of ["x", "y", "z"].entries()) {
+		a.applyEdit(new Edit([1 + i, "", char, 2 + i]));
+		a.select(at(2 + i));
+	}
+	sync();
+	Assert.is(shared(), 1);
+	Assert.is(b.value, "axyzb");
+	Assert.equal(b.peers[0].selection, at(4));
+});
+
+collabTest("a presence waits for the edits its copy had seen", () => {
+	const {states: [a, b], queues, deliver} = company("", ["a", "b"]);
+	a.select(at(0));
+	a.applyEdit(new Edit([0, "", "abc", 0]));
+	a.select(at(1));
+	queues[1].reverse();
+	deliver(1, 1);
+	Assert.equal(b.peers, []);
+	deliver(1);
+	Assert.is(b.value, "abc");
+	// The first presence comes last, and says nothing new.
+	Assert.equal(b.peers[0].selection, at(1));
+});
+
+collabTest("a relay can say a copy left, and show it to those who join", () => {
+	const {states: [a, server], sync} = company("abc", ["a", "server"]);
+	a.select(at(2));
+	sync();
+	const presence = server.presence("a")!;
+	const c = new EditableState({id: "c", snapshot: server.snapshot()});
+	Assert.ok(c.receivePresence(presence));
+	Assert.not.ok(c.receivePresence(presence));
+	Assert.equal(c.peers[0].selection, at(2));
+	Assert.ok(c.receivePresence({...presence, selection: null}));
+	Assert.equal(c.peers, []);
+	Assert.is(c.presence("a"), undefined);
+	// It comes back, where it was or somewhere else.
+	Assert.ok(c.receivePresence(presence));
+	Assert.ok(c.receivePresence({...a.presence()!, selection: at(1)}));
+	Assert.equal(c.peers[0].selection, at(1));
+	Assert.throws(() =>
+		c.receivePresence({...presence, selection: at(-1)}));
+});
+
+collabTest("everyone agrees where everyone is", () => {
+	let seed = 7;
+	const ri = (n: number) => {
+		seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+		return Math.floor((seed / 0x7fffffff) * n);
+	};
+	for (let run = 0; run < 150; run++) {
+		const {states, sync, deliver} = company("[]", ["a", "b", "c", "watcher"]);
+		// Without deletions, a caret is always just behind some character, so
+		// there is one right answer. With them, it only has to fit.
+		const deletes = run % 2 === 1;
+		for (let step = 0; step < 60; step++) {
+			const i = ri(4);
+			const state = states[i];
+			const {length} = state.value;
+			const kind = ri(4);
+			if (kind === 0) {
+				const start = ri(length + 1);
+				state.select(at(start, start + ri(length - start + 1)));
+			} else if (kind === 1 && i < 3) {
+				const start = ri(length + 1);
+				state.applyEdit(
+					deletes && ri(2) && start < length
+						? new Edit([start, state.value[start], "", length])
+						: new Edit([start, "", "xyz"[i], length]),
+				);
+				if (deletes && ri(6) === 0) state.undo();
+			} else {
+				deliver(i, 1 + ri(6));
+			}
+			for (const {selection} of state.peers) {
+				Assert.ok(selection.start >= 0 && selection.start <= selection.end);
+				Assert.ok(selection.end <= state.value.length);
+			}
+		}
+		sync();
+		for (const state of states) {
+			Assert.is(state.value, states[0].value);
+			if (deletes) continue;
+			for (const peer of state.peers) {
+				const owner = states.find((other) => other.id === peer.id)!;
+				Assert.equal(
+					peer.selection,
+					owner.presence()!.selection,
+					`run ${run}: ${peer.id} in ${state.id}`,
+				);
+			}
+		}
+	}
 });
 
 collabTest.run();

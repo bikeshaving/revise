@@ -14,8 +14,8 @@
  * arrive in any order should each be a stream of their own.
  */
 import {Edit} from "../edit.js";
-import {checkClock} from "./message.js";
-import type {EditId, StateMessage} from "./message.js";
+import {checkClock, checkPresence} from "./message.js";
+import type {EditId, StateMessage, StatePresence} from "./message.js";
 
 /** The version byte which starts every stream. */
 export const FORMAT_VERSION = 1;
@@ -34,6 +34,7 @@ const _pending = Symbol.for("MessageDecoder._pending");
 const _failed = Symbol.for("MessageDecoder._failed");
 const _count = Symbol.for("MessageDecoder._count");
 const _onCheckpoint = Symbol.for("MessageDecoder._onCheckpoint");
+const _onPresence = Symbol.for("MessageDecoder._onPresence");
 
 /** Thrown inside the decoder when an item runs past the bytes it has. */
 const TRUNCATED = new FormatError("Truncated");
@@ -60,7 +61,8 @@ const SPARE = 0x20;
 // Kinds of record.
 const TIME = 0;
 const AUTHOR = 1;
-// Reserved: 2 for padding, 3 for presence.
+// Reserved: 2 for padding.
+const PRESENCE = 3;
 const SOURCE = 4;
 const CHECKPOINT = 5;
 
@@ -446,18 +448,26 @@ function checkEdit(parts: Array<string | number>): void {
 	}
 }
 
-function writeCopy(w: Writer, context: Context, site: string): void {
+// A copy which the stream has not named joins the table, unless `aside`.
+function writeCopy(
+	w: Writer,
+	context: Context,
+	site: string,
+	aside = false,
+): void {
 	const copy = context.copies.get(site);
 	if (copy) {
 		w.uint(copy.index + 1);
 	} else {
 		w.uint(0);
 		w.text(site);
-		context.add(site);
+		if (!aside) {
+			context.add(site);
+		}
 	}
 }
 
-function readCopy(r: Reader, context: Context): string {
+function readCopy(r: Reader, context: Context, aside = false): string {
 	const k = r.uint();
 	if (k === 0) {
 		const site = r.text();
@@ -465,7 +475,10 @@ function readCopy(r: Reader, context: Context): string {
 			throw new FormatError("Copy named twice");
 		}
 
-		context.add(site);
+		if (!aside) {
+			context.add(site);
+		}
+
 		return site;
 	} else if (k > context.names.length) {
 		throw new FormatError("No such copy");
@@ -484,7 +497,12 @@ function checkIds(ids: EditId[]): void {
 
 // Ids are runs of consecutive clocks from one copy, each starting from the
 // highest clock of that copy the stream had named before the message.
-function writeIds(w: Writer, context: Context, ids: EditId[]): void {
+function writeIds(
+	w: Writer,
+	context: Context,
+	ids: EditId[],
+	aside = false,
+): void {
 	const runs: Array<[start: EditId, count: number]> = [];
 	for (const id of ids) {
 		const last = runs[runs.length - 1];
@@ -497,17 +515,17 @@ function writeIds(w: Writer, context: Context, ids: EditId[]): void {
 
 	w.uint(runs.length);
 	for (const [[start, site], count] of runs) {
-		writeCopy(w, context, site);
-		w.int(context.copies.get(site)!.named - start);
+		writeCopy(w, context, site, aside);
+		w.int((context.copies.get(site)?.named ?? 0) - start);
 		w.uint(count - 1);
 	}
 }
 
-function readIds(r: Reader, context: Context): EditId[] {
+function readIds(r: Reader, context: Context, aside = false): EditId[] {
 	const ids: EditId[] = [];
 	for (let runs = r.uint(); runs > 0; runs--) {
-		const site = readCopy(r, context);
-		const start = context.copies.get(site)!.named - r.int();
+		const site = readCopy(r, context, aside);
+		const start = (context.copies.get(site)?.named ?? 0) - r.int();
 		const count = r.uint() + 1;
 		if (start < 1 || !Number.isSafeInteger(start + count - 1)) {
 			throw new FormatError("Bad id");
@@ -554,6 +572,65 @@ function writeCheckpoint(w: Writer, checkpoint: Checkpoint): void {
 	payload.blob(key);
 	payload.blob(signature);
 	writeRecord(w, CHECKPOINT, payload);
+}
+
+const DIRECTIONS = ["none", "forward", "backward"] as const;
+
+// A presence changes nothing in the context, so that the messages around it
+// are encoded as they would be without it.
+function writePresence(
+	w: Writer,
+	context: Context,
+	presence: StatePresence,
+): void {
+	checkPresence(presence);
+	const {id, seq, parents, selection, author} = presence;
+	checkIds(parents);
+	const payload = new Writer();
+	writeCopy(payload, context, id, true);
+	payload.uint(seq);
+	writeIds(payload, context, parents, true);
+	if (selection) {
+		payload.uint(DIRECTIONS.indexOf(selection.direction) + 1);
+		payload.uint(selection.start);
+		payload.uint(selection.end - selection.start);
+	} else {
+		payload.uint(0);
+	}
+
+	if (author !== undefined) {
+		payload.text(author);
+	}
+
+	writeRecord(w, PRESENCE, payload);
+}
+
+function readPresence(r: Reader, context: Context): StatePresence {
+	const id = readCopy(r, context, true);
+	const seq = r.uint();
+	const parents = readIds(r, context, true);
+	const kind = r.uint();
+	if (kind > DIRECTIONS.length) {
+		throw new FormatError("Bad direction");
+	}
+
+	let selection: StatePresence["selection"] = null;
+	if (kind > 0) {
+		const start = r.uint();
+		const end = start + r.uint();
+		if (!Number.isSafeInteger(end)) {
+			throw new FormatError("Number too large");
+		}
+
+		selection = {start, end, direction: DIRECTIONS[kind - 1]};
+	}
+
+	const presence: StatePresence = {id, seq, parents, selection};
+	if (!r.done) {
+		presence.author = r.text();
+	}
+
+	return presence;
 }
 
 function isOnly(ids: EditId[], clock: number, site: string): boolean {
@@ -702,13 +779,13 @@ function writeMessage(
 
 /**
  * Reads a record, which says something about the messages after it, and
- * returns it if it is a checkpoint.
+ * returns it if it stands on its own: a checkpoint, or a presence.
  */
 function readRecord(
 	r: Reader,
 	context: Context,
 	kind: number,
-): Checkpoint | undefined {
+): Checkpoint | StatePresence | undefined {
 	const payload = new Reader(r.take(r.uint()));
 	try {
 		switch (kind) {
@@ -759,6 +836,15 @@ function readRecord(
 				return checkpoint;
 			}
 
+			case PRESENCE: {
+				const presence = readPresence(payload, context);
+				if (!payload.done) {
+					throw new FormatError("Bad record");
+				}
+
+				return presence;
+			}
+
 			// Records of other kinds, from later versions, are skipped.
 		}
 	} catch (err) {
@@ -769,14 +855,11 @@ function readRecord(
 	return undefined;
 }
 
-/**
- * Reads a message, or a record, for which it returns the checkpoint if it is
- * one, or else undefined.
- */
+/** Reads a message, or a record, as readRecord does. */
 function readItem(
 	r: Reader,
 	context: Context,
-): StateMessage | Checkpoint | undefined {
+): StateMessage | Checkpoint | StatePresence | undefined {
 	const header = r.byte();
 	let message: StateMessage;
 	if (header & TYPED || (header & KIND) === ERASED) {
@@ -956,6 +1039,21 @@ export class MessageEncoder {
 		this[_started] = true;
 		return w.buffer.slice(0, w.size);
 	}
+
+	/**
+	 * The bytes for a presence, which follow those of the calls before. For a
+	 * connection, not for a history to keep.
+	 */
+	encodePresence(presence: StatePresence): Uint8Array {
+		const w = new Writer();
+		if (!this[_started]) {
+			w.byte(FORMAT_VERSION);
+		}
+
+		writePresence(w, this[_context], presence);
+		this[_started] = true;
+		return w.buffer.slice(0, w.size);
+	}
 }
 
 export interface MessageDecoderOptions {
@@ -964,6 +1062,12 @@ export interface MessageDecoderOptions {
 	 * decoder had read before it.
 	 */
 	onCheckpoint?: (checkpoint: Checkpoint, messages: number) => void;
+
+	/**
+	 * Called with each presence in the stream, before `decode` returns the
+	 * messages around it: `receivePresence()` waits for those it needs.
+	 */
+	onPresence?: (presence: StatePresence) => void;
 }
 
 /**
@@ -977,6 +1081,7 @@ export class MessageDecoder {
 	declare [_failed]: boolean;
 	declare [_count]: number;
 	declare [_onCheckpoint]: MessageDecoderOptions["onCheckpoint"];
+	declare [_onPresence]: MessageDecoderOptions["onPresence"];
 
 	constructor(options?: MessageDecoderOptions) {
 		this[_context] = new Context();
@@ -985,6 +1090,7 @@ export class MessageDecoder {
 		this[_failed] = false;
 		this[_count] = 0;
 		this[_onCheckpoint] = options?.onCheckpoint;
+		this[_onPresence] = options?.onPresence;
 	}
 
 	/** How many bytes the decoder holds of an item it has not finished. */
@@ -1029,6 +1135,8 @@ export class MessageDecoder {
 				const item = readItem(r, context);
 				if (item && "signature" in item) {
 					this[_onCheckpoint]?.(item, this[_count]);
+				} else if (item && "seq" in item) {
+					this[_onPresence]?.(item);
 				} else if (item) {
 					messages.push(item);
 					this[_count]++;

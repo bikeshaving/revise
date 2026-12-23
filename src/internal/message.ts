@@ -44,6 +44,35 @@ export interface StateMessage {
 }
 
 /**
+ * Where someone's caret or selection is, for the other copies to show. Safe to
+ * pass through JSON. It is about now, so it is not part of the document or of
+ * its history, and only the latest from each copy matters.
+ */
+export interface StatePresence {
+	/** The copy whose selection it is. */
+	id: string;
+
+	/** Greater than that of every earlier presence from the same copy. */
+	seq: number;
+
+	/**
+	 * The latest edits the copy had seen, as for a message: the document which
+	 * the selection's indexes are for.
+	 */
+	parents: EditId[];
+
+	/** Null once the copy has no selection to show, or has left. */
+	selection: {
+		start: number;
+		end: number;
+		direction: "forward" | "backward" | "none";
+	} | null;
+
+	/** Whose selection it is, such as a user's id, as its sender says. */
+	author?: string;
+}
+
+/**
  * For each site, the highest clock of the edits from that site which a
  * copy has integrated. A copy integrates each site's edits in order, so
  * this says exactly which edits it has. Safe to pass through JSON.
@@ -70,5 +99,26 @@ export function checkClock({id: [clock], parents}: StateMessage): void {
 		throw new Error(
 			`Message has clock ${clock}, but its parents make it ${highest + 1}`,
 		);
+	}
+}
+
+/** Throws unless a presence is one which a copy could have made. */
+export function checkPresence(presence: StatePresence): void {
+	const {id, seq, parents, selection, author} = presence;
+	const isIndex = (n: unknown): boolean =>
+		Number.isSafeInteger(n) && (n as number) >= 0;
+	if (
+		typeof id !== "string" ||
+		!isIndex(seq) ||
+		!Array.isArray(parents) ||
+		(author !== undefined && typeof author !== "string") ||
+		(selection !== null &&
+			!(selection &&
+				isIndex(selection.start) &&
+				isIndex(selection.end) &&
+				selection.start <= selection.end &&
+				["forward", "backward", "none"].includes(selection.direction)))
+	) {
+		throw new TypeError(`Bad presence: ${JSON.stringify(presence)}`);
 	}
 }

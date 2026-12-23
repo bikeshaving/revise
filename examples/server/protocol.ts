@@ -3,8 +3,9 @@
  *
  * Edits travel as binary frames: each direction of a connection is one
  * stream of the binary format in `@b9g/revise/format.js`, which starts afresh
- * with each connection, so a keystroke takes a few bytes. Everything else is
- * JSON, in text frames.
+ * with each connection, so a keystroke takes a few bytes. The same streams
+ * carry presence: where each person's selection is. Everything else is JSON,
+ * in text frames.
  *
  * The handshake: a client opens a connection and sends `hello`, and sends
  * nothing else until the server's `welcome`. Then each side sends edits as
@@ -16,7 +17,7 @@
 import type {EditId, StateSnapshot, StateVersion} from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 5;
+export const PROTOCOL = 6;
 
 /**
  * The first message on every connection is a hello. A new client sends no
