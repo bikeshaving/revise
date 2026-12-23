@@ -575,7 +575,7 @@ export class EditableState {
 
 	/**
 	 * Holds the messages given to `receive()` until `resume()`, so that only
-	 * this copy's own edits change the value: for while an input method is
+	 * this copy's own edits change the value: for while an IME is
 	 * composing, when the text on the page cannot change under it. Edits made
 	 * meanwhile merge with those held as if they had been made at once.
 	 */

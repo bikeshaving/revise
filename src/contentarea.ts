@@ -57,7 +57,7 @@ export class ContentAreaElement extends HTMLElement {
 	}
 
 	/**
-	 * Whether the user is composing text with an input method. Until they are
+	 * Whether the user is composing text with an IME. Until they are
 	 * done there is no contentchange event for it, and changing the DOM or the
 	 * selection would cut the composition short.
 	 */

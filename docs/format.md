@@ -187,7 +187,7 @@ their own.
   A copy's edits move its selection too, to just after the last change of the
   edit. An encoder need not send a presence that says only that.
 - **SOURCE (k = 4):** sets how a copy's edits came about, such as `type`,
-  `paste`, `drop`, `cut`, `compose` (an input method) or `replace`
+  `paste`, `drop`, `cut`, `compose` (an IME) or `replace`
   (autocorrect). The payload is laid out as AUTHOR's, and every later
   message from that copy gets this value as `source`.
 - **CHECKPOINT (k = 5):** a signed statement of what the history held at a

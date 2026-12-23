@@ -47,7 +47,7 @@ const NIHONGO = ["に", "にほ", "にほん", "にほんご", "日本語"];
 const START =
 	"Edit me in several windows.\nTake one offline, edit both, and bring it back.\n";
 
-test.describe("An input method", () => {
+test.describe("An IME", () => {
 	test("composes slowly, while the page refreshes", async ({browser}) => {
 		const page = await open(browser, "ime-slow");
 		const cdp = await page.context().newCDPSession(page);

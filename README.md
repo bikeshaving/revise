@@ -94,9 +94,9 @@ objects.
 - `getSelectionRange(): SelectionRange`
 - `setSelectionRange(start, end, direction?): void`
 - `composing: boolean` — Whether the user is composing text with an input
-  method, as for Japanese or Chinese. The change arrives as one `contentchange`
-  when they are done; changing the DOM or the selection before then cuts the
-  composition short.
+  method editor (IME). The change arrives as one `contentchange` when they
+  are done; changing the DOM or the selection before then cuts the composition
+  short.
 - `indexAt(node, offset): number` — Convert a DOM position to a text index.
 - `nodeOffsetAt(index): [Node | null, number]` — Convert a text index to a DOM position.
 - `source(name): boolean` — Tag the next DOM mutation cycle so `contentchange` events include a `source` property. Returns `true` if content changed.
@@ -193,7 +193,7 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   move it from there. `Editable` from `@b9g/crankeditable` does this for
   you; call it yourself if you render the document another way.
 - `pause()` and `resume(): Edit | null` — Hold the edits received in between,
-  so that the text stays as it is while an input method is composing.
+  so that the text stays as it is while an IME is composing.
   `Editable` does this for you. If you render the document another way, leave
   the page and its selection alone while `area.composing` is true.
 - `undo()` and `redo()` take back this copy's own edits where that text is

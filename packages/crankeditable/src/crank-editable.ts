@@ -26,7 +26,7 @@ export type CrankEditableProps = EditableProps;
 /**
  * How an edit came about, from the input type of the `beforeinput` event
  * which caused it: "type" for typing and deleting, "paste", "drop", "cut",
- * "compose" for an input method, "replace" for autocorrect and spelling
+ * "compose" for an IME, "replace" for autocorrect and spelling
  * suggestions, or the input type itself for anything else.
  */
 export function sourceOfInput(inputType: string): string {
@@ -71,7 +71,7 @@ export function *Editable(this: Context<EditableProps>, {
 	// connectedCallback calls validate() with source=null before this.after()
 	// can call el.source("render"). Skip that initial contentchange.
 	let initial = true;
-	// While an input method is composing, the page is left as it is, because
+	// While an IME is composing, the page is left as it is, because
 	// any change to the text or the selection would cut the composition short.
 	// The state holds the edits of others until then. This is the state, and
 	// its value when the composition began.
