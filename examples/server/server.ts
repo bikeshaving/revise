@@ -8,6 +8,8 @@
  *
  * - DATA is the SQLite database which keeps the documents: documents.db
  *   beside this file, if not given.
+ * - HOST is the address to listen on: this machine alone, if not given. There
+ *   is no sign-in, so with 0.0.0.0 anyone on the network can read and edit.
  * - PORT is the port.
  * - GRACE is how long a client may stay away, in milliseconds, before the
  *   server stops waiting for it when trimming.
@@ -100,6 +102,8 @@ const client = await build.outputs[0].text();
 const page = Bun.file(new URL("./index.html", import.meta.url).pathname);
 
 const server = Bun.serve<Connection>({
+	// Anyone who can connect can read and edit, as there is no sign-in.
+	hostname: process.env.HOST || "127.0.0.1",
 	port: Number(process.env.PORT) || 3000,
 	async fetch(request, server) {
 		const {pathname} = new URL(request.url);
