@@ -38,6 +38,9 @@ function isComplex(edit: Edit): boolean {
  * undid and redid it, in turn.
  */
 export class HistoryGroup {
+	/** The first of the step's edits, which names it from then on. */
+	id: EditId;
+
 	/**
 	 * The ids, as runs of `count` from one copy whose clocks go up by one, as
 	 * those of typing do. An id for each keystroke would take far more memory
@@ -72,13 +75,15 @@ export class HistoryGroup {
 
 	constructor(
 		ids: EditId[],
-		{edits = ids.length, edit, mark, skipped = false}: {
+		{id = ids[0], edits = ids.length, edit, mark, skipped = false}: {
+			id?: EditId;
 			edits?: number;
 			edit: Edit | null;
 			mark: number;
 			skipped?: boolean;
 		},
 	) {
+		this.id = id;
 		this.runs = [];
 		this.edits = edits;
 		this.edit = edit;
@@ -108,6 +113,19 @@ export class HistoryGroup {
 	revertible(): EditId[] {
 		const {ids} = this;
 		return ids.length === this.edits ? ids : ids.slice(-1);
+	}
+
+	/** Adds another of the step's own edits, after any undo and redo of it. */
+	extend(id: EditId): void {
+		if (this.runs.reduce((sum, run) => sum + run.count, 0) > this.edits) {
+			// Reverting the redo takes back all there was.
+			const {clock, site, count} = this.runs[this.runs.length - 1];
+			this.runs = [{clock: clock + count - 1, site, count: 1}];
+			this.edits = 1;
+		}
+
+		this.add(id);
+		this.edits++;
 	}
 }
 
@@ -245,14 +263,7 @@ export class EditHistory {
 			this.current = this.undoStack.pop();
 		}
 
-		if (group.ids.length > group.edits) {
-			// It was undone and redone. Reverting the redo takes back all of it.
-			group.ids = group.ids.slice(-1);
-			group.edits = 1;
-		}
-
-		group.ids.push(id);
-		group.edits++;
+		group.extend(id);
 		// Something from outside in between makes the change more than the
 		// group's own, so undoing it goes by the ids alone.
 		group.edit = group.edit !== null && group.mark === mark

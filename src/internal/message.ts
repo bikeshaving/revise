@@ -83,10 +83,14 @@ export type StateVersion = Record<string, number>;
  * Thrown for a message which a copy has trimmed too much of its log to take:
  * its author had not seen all of what was discarded, or it reverts some of it.
  * The copy has to start again from a snapshot which still has those edits.
+ * Also thrown by `since()`, for a version which lacks what was discarded.
  */
 export class TrimmedError extends Error {
-	constructor([clock, site]: EditId) {
-		super(`Edit ${clock}@${site} needs edits which this copy has trimmed`);
+	constructor([
+		clock,
+		site,
+	]: EditId, problem = "needs edits which this copy has trimmed") {
+		super(`Edit ${clock}@${site} ${problem}`);
 		this.name = "TrimmedError";
 	}
 }

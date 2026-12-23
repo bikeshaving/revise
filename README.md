@@ -144,6 +144,9 @@ together value, keyer, history, and selection.
 - `undo(): Edit | null` — Undo the last edit group. Returns the change it
   made, for moving marks of your own, or null if there was nothing to undo.
 - `redo(): Edit | null` — Redo the last undone edit group, likewise.
+- `undoStep`, `redoStep: string | undefined` — Names for the steps which undo
+  and redo would come to first, which stay the same as steps are joined,
+  undone, redone and saved.
 - `canUndo(): boolean`
 - `canRedo(): boolean`
 - `checkpoint(): void` — Break the current edit group.
@@ -277,6 +280,9 @@ reach it, that part can go:
   what was trimmed, such as one made offline by someone who was forgotten too
   soon. The copy has to start again from a snapshot which has those edits, so
   something, such as a server, should keep the whole history.
+- `since(version): StateMessage[]` — The edits which a copy with that `version`
+  lacks, to send one which has been away. Throws a `TrimmedError` if this copy
+  has trimmed any of them.
 - `snapshot(): StateSnapshot` — The document as `{base, trimmed, heads, messages}`:
   the text with exactly the trimmed edits, which is the same for every copy
   trimmed to that version, and every other edit as the message which carried
@@ -312,6 +318,8 @@ stay away too long.
 **A server.** [`examples/server`](examples/server) is a WebSocket server for
 any number of documents, with a client page. Run it with
 `npm run example:server` and open http://localhost:3000 in several windows.
+Only this machine can connect, as there is no sign-in. To try it from a phone
+on a network you trust, set `HOST=0.0.0.0`.
 
 - New clients join from a snapshot. Clients which reconnect are sent what
   they missed and resend what they made offline. Everyone sees where the

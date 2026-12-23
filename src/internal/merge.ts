@@ -1026,6 +1026,36 @@ export function snapshotLog(log: Log): StateSnapshot {
 	};
 }
 
+/** The messages for the edits in the log which a version lacks. */
+export function messagesSince(log: Log, version: StateVersion): StateMessage[] {
+	const lacks = ([clock, site]: EditId): boolean =>
+		(version[site] ?? 0) < clock;
+	for (const [site, clock] of log.trimmed) {
+		if (lacks([clock, site])) {
+			throw new TrimmedError([
+				clock,
+				site,
+			], "is not in the version, and this copy has trimmed it");
+		}
+	}
+
+	// Only the blocks from the first which holds an edit it lacks.
+	let first = log.packed.length;
+	for (let {floor} = log; first > 0; {floor} = log.packed[first]) {
+		if (![...floor].some(([site, clock]) => lacks([clock, site]))) {
+			break;
+		}
+
+		first--;
+	}
+
+	return [
+		...log.packed.slice(first).flatMap((block) => readBlock(block).messages),
+		...messagesOf(log.entries, log.floor),
+		...log.waiting,
+	].filter((message) => lacks(message.id));
+}
+
 /**
  * The messages which carried the given entries, a run of the log. `floor` is
  * the highest clock of each copy's edits before them.

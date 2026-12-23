@@ -8,6 +8,7 @@ import {
 	createLog,
 	forgetCopy,
 	joinLog,
+	messagesSince,
 	placeSelection,
 	readValue,
 	receiveMessage,
@@ -284,6 +285,9 @@ export interface SavedHistoryStep {
 	/** Which stack the step is on, or "current" for the step being typed. */
 	stack: "undo" | "redo" | "current";
 
+	/** The first of the step's edits. That of `ids`, if not given. */
+	id?: EditId;
+
 	/** The step's own edits, then the reverts which undid and redid it. */
 	ids: EditId[];
 
@@ -299,6 +303,10 @@ export interface SavedHistoryStep {
 	 * undoing or redoing it needs no rebuilding.
 	 */
 	edit?: Array<string | number>;
+}
+
+function nameStep(group: HistoryGroup | undefined): string | undefined {
+	return group && `${group.id[0]}@${group.id[1]}`;
 }
 
 function generateId(): string {
@@ -373,6 +381,7 @@ export class EditableState {
 			// happened since, and none of the count of outside changes, 0, either.
 			for (const step of saved.history) {
 				const group = new HistoryGroup(step.ids, {
+					id: step.id,
 					edits: step.edits,
 					edit: step.edit ? new Edit(step.edit) : null,
 					mark: step.edit ? 0 : -1,
@@ -453,6 +462,26 @@ export class EditableState {
 	 */
 	get version(): StateVersion {
 		return Object.fromEntries(this[_log].version);
+	}
+
+	/**
+	 * A name for the step which undo() would come to first, for an app to
+	 * keep things of its own by, such as whether the text is as last saved.
+	 * It stays the same as the step is joined, undone, redone and saved. Right
+	 * after redo(), it is the step which was redone.
+	 */
+	get undoStep(): string | undefined {
+		const {current, undoStack} = this[_history];
+		return nameStep(current ?? undoStack[undoStack.length - 1]);
+	}
+
+	/**
+	 * A name for the step which redo() would come to first, like `undoStep`.
+	 * Right after undo(), it is the step which was undone.
+	 */
+	get redoStep(): string | undefined {
+		const {redoStack} = this[_history];
+		return nameStep(redoStack[redoStack.length - 1]);
 	}
 
 	/**
@@ -745,6 +774,7 @@ export class EditableState {
 			stack: SavedHistoryStep["stack"],
 		): SavedHistoryStep => ({
 			stack,
+			id: group.id,
 			ids: group.ids,
 			edits: group.edits,
 			skipped: group.skipped,
@@ -771,6 +801,16 @@ export class EditableState {
 	 */
 	snapshot(): StateSnapshot {
 		return snapshotLog(this[_log]);
+	}
+
+	/**
+	 * The edits which a copy with the given `version` lacks, as messages for
+	 * it to receive: what to send one which has been away. Throws a
+	 * TrimmedError if it lacks any which this copy has trimmed. It needs a
+	 * snapshot from a copy which has them.
+	 */
+	since(version: StateVersion): StateMessage[] {
+		return messagesSince(this[_log], version);
 	}
 
 	/**

@@ -1363,4 +1363,86 @@ collabTest("steps joined at random undo and redo whole", () => {
 	}
 });
 
+collabTest(
+	"a step keeps its name as it is joined, undone, redone, saved",
+	() => {
+		const state = new EditableState({id: "a", value: "one"});
+		Assert.is(state.undoStep, undefined);
+		state.setValue("one two");
+		const first = state.undoStep;
+		Assert.ok(first);
+		state.checkpoint();
+		state.setValue("one two three");
+		const second = state.undoStep;
+		Assert.is.not(second, first);
+		state.setValue("1 two three", {join: true});
+		Assert.is(state.undoStep, second);
+
+		state.undo();
+		Assert.is(state.redoStep, second);
+		Assert.is(state.undoStep, first);
+		state.redo();
+		Assert.is(state.undoStep, second);
+		Assert.is(state.redoStep, undefined);
+
+		// Joining what was redone leaves the revert as the first of its edits.
+		state.setValue("1 2 three", {join: true});
+		Assert.is(state.undoStep, second);
+		const saved = new EditableState({
+			saved: JSON.parse(JSON.stringify(state.save())),
+		});
+		Assert.is(saved.undoStep, second);
+		saved.undo();
+		Assert.is(saved.value, "one two");
+		Assert.is(saved.redoStep, second);
+		Assert.is(saved.undoStep, first);
+	},
+);
+
+collabTest("since() is what another copy lacks, however much is packed", () => {
+	const options = {value: "base\n"};
+	const a = new EditableState({...options, id: "a"});
+	const b = new EditableState({...options, id: "b"});
+	const catchUp = (to: EditableState, from: EditableState): number => {
+		const messages = from.since(to.version);
+		for (const message of JSON.parse(JSON.stringify(messages))) {
+			to.receive(message);
+		}
+
+		return messages.length;
+	};
+
+	for (const count of [1, 5000, 3, 0, 2500]) {
+		for (let i = 0; i < count; i++) {
+			const {length} = a.value;
+			a.applyEdit(new Edit([length, "", String(i % 10), length]));
+		}
+
+		Assert.is(catchUp(b, a), count);
+		Assert.is(b.value, a.value);
+		Assert.equal(b.version, a.version);
+	}
+
+	// Both ways, after both were changed, one of them by an undo.
+	a.undo();
+	b.setValue("b " + b.value);
+	Assert.is(catchUp(b, a), 1);
+	Assert.is(catchUp(a, b), 1);
+	Assert.is(b.value, a.value);
+	Assert.is(new EditableState({snapshot: a.snapshot()}).since({}).length, 7506);
+});
+
+collabTest("since() throws for a version which lacks trimmed edits", () => {
+	const {states: [a, b], sync} = network("one", ["a", "b"]);
+	a.applyEdit(new Edit([3, "", " two", 3]), {history: false});
+	sync();
+	b.applyEdit(new Edit([7, "", " three", 7]), {history: false});
+	sync();
+	Assert.ok(a.trim({b: b.version}) > 0);
+	Assert.throws(() => a.since({}), (err: Error) => err.name === "TrimmedError");
+	Assert.equal(a.since(b.version), []);
+	a.setValue("zero one two three");
+	Assert.is(a.since(b.version).length, 1);
+});
+
 collabTest.run();

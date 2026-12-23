@@ -158,6 +158,8 @@ All are optional. Those for working with other copies are under [Collaboration](
 
 - **`redo(): Edit | null`** — Redo the last undone edit group, likewise.
 
+- **`undoStep: string | undefined`**, **`redoStep: string | undefined`** — Names for the steps which undo and redo would come to first. A name stays the same as its step is joined, undone, redone and saved, so you can keep things of your own by it. Right after `undo()`, `redoStep` is the step which was undone. Right after `redo()`, `undoStep` is the one redone.
+
 - **`canUndo(): boolean`**
 
 - **`canRedo(): boolean`**
@@ -263,6 +265,18 @@ socket.onmessage = (event) => {
 When a copy disconnects, whoever notices tells the others by sending its last presence with no selection: `{...state.presence(id), selection: null}`.
 
 ### Joining
+
+**`since(version): StateMessage[]`** is the edits which a copy with that `version` lacks. Send them to one which has been away:
+
+```ts
+for (const message of alice.since(bob.version)) {
+  bob.receive(message);
+}
+```
+
+It throws a `TrimmedError` if this copy has trimmed any of them. The other copy then has to start again from a snapshot which still has them.
+
+Do not combine a copy's own edits with `compose()` while messages arrive: an edit made after someone else's is an edit of a document which the one before never saw. Compose the edits which `receive()` returns along with your own, in the order they were applied.
 
 **`snapshot(): StateSnapshot`** is the document as plain data, from which a new copy starts:
 
