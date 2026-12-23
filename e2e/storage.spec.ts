@@ -196,6 +196,13 @@ test("nothing anyone saw is lost when the server is killed", async () => {
 		}
 
 		clearInterval(typing);
+		// They may agree already, with nothing to send, before it is back up.
+		await expect
+			.poll(
+				() => fetch(base + "state").then(({ok}) => ok, () => false),
+				{timeout: 15_000},
+			)
+			.toBe(true);
 		await expect.poll(
 			() => typists.every(({unconfirmed, state}) =>
 				!unconfirmed.length && state!.value === typists[0].state!.value),
