@@ -1,11 +1,10 @@
 import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
-import {EditHistory, revertible} from "./history.js";
-import type {HistoryGroup} from "./history.js";
-import {Keyer} from "./keyer.js";
+import {EditHistory, revertible} from "./internal/history.js";
+import type {HistoryGroup} from "./internal/history.js";
+import {Keyer} from "./internal/keyer.js";
 import {
 	addEdit,
-	compareIds,
 	createLog,
 	forgetCopy,
 	joinLog,
@@ -15,14 +14,10 @@ import {
 	reverting,
 	snapshotLog,
 	trimLog,
-} from "./merge.js";
-import type {
-	EditId,
-	Log,
-	StateMessage,
-	StateSnapshot,
-	StateVersion,
-} from "./merge.js";
+} from "./internal/merge.js";
+import type {Log, StateSnapshot} from "./internal/merge.js";
+import {compareIds} from "./internal/message.js";
+import type {EditId, StateMessage, StateVersion} from "./internal/message.js";
 
 const _log = Symbol.for("EditableState._log");
 const _history = Symbol.for("EditableState._history");
@@ -39,7 +34,8 @@ const _hint = Symbol.for("EditableState._hint");
 
 export type {SelectionRange};
 export type {EditId, StateMessage, StateSnapshot, StateVersion};
-export type {HistoryGroup};
+export {Keyer};
+export type {EditHistory, HistoryGroup};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
 	const ops = edit.operations();
@@ -208,7 +204,7 @@ function generateId(): string {
  * takes back this copy's own edits and leaves everyone else's in place.
  *
  * Each copy keeps a log of edits, from which it merges the edits of others.
- * See Log, in merge.ts.
+ * See Log, in internal/merge.ts.
  */
 export class EditableState {
 	/** The edits, and the union string which merges them. */

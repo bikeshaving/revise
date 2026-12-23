@@ -39,12 +39,13 @@ import {
 import type {ServerWebSocket} from "bun";
 
 import {repositorySource} from "../../scripts/repository-source.ts";
-import {MessageDecoder, MessageEncoder} from "../../src/format.ts";
 import {
 	generateCheckpointKeys,
 	HistoryChain,
+	MessageDecoder,
+	MessageEncoder,
 	verifyHistory,
-} from "../../src/provenance.ts";
+} from "../../src/format.ts";
 import {EditableState} from "../../src/state.ts";
 import type {EditId, StateMessage, StateVersion} from "../../src/state.ts";
 import {covers, includes, PROTOCOL} from "./protocol.ts";

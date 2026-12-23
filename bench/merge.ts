@@ -6,7 +6,7 @@
  * a cursor which moves forward, with occasional deletions and jumps.
  */
 import {Edit} from "../src/edit.js";
-import {addEdit, createLog, revertEdits} from "../src/merge.js";
+import {addEdit, createLog, revertEdits} from "../src/internal/merge.js";
 import {EditableState} from "../src/state.js";
 import type {StateMessage} from "../src/state.js";
 

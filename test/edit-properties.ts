@@ -2,7 +2,8 @@ import fc from "fast-check";
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
-import {Edit, factor, synthesize} from "../src/edit";
+import {Edit} from "../src/edit";
+import {factor, synthesize} from "../src/internal/parts";
 
 const test = suite("Edit properties");
 
@@ -490,9 +491,9 @@ test("factor and synthesize: synthesizing what factor gives back is the same edi
 		fc.property(
 			fc.string({maxLength: 20}).chain((base) => arbitraryEdit(base)),
 			(edit) => {
-				Assert.equal(synthesize(...factor(edit)).parts, edit.parts);
+				Assert.equal(synthesize(...factor(edit)), edit.parts);
 				const normalized = edit.normalize();
-				Assert.equal(synthesize(...factor(normalized)).parts, normalized.parts);
+				Assert.equal(synthesize(...factor(normalized)), normalized.parts);
 			},
 		),
 	);

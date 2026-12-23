@@ -2,7 +2,7 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {Edit} from "../src/edit.js";
-import {Keyer} from "../src/keyer.js";
+import {Keyer} from "../src/state.js";
 
 const test = suite("Keyer");
 test("keyAt/transform", () => {

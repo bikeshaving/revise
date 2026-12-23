@@ -1,7 +1,7 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
-import {consolidate, Edit, factor, Subseq as S} from "../src/edit";
+import {Edit, Subseq as S} from "../src/edit";
 import {
 	addEdit,
 	createLog,
@@ -14,14 +14,10 @@ import {
 	reverting,
 	snapshotLog,
 	trimLog,
-} from "../src/merge";
-import type {
-	EditId,
-	Log,
-	StateMessage,
-	StateSnapshot,
-	StateVersion,
-} from "../src/merge";
+} from "../src/internal/merge";
+import type {Log, StateSnapshot} from "../src/internal/merge";
+import type {EditId, StateMessage, StateVersion} from "../src/internal/message";
+import {consolidate, factor} from "../src/internal/parts";
 
 const test = suite("Merging");
 

@@ -123,29 +123,6 @@ strings.
 **`EditBuilder`** — Fluent builder for constructing edits:
 `insert(value)`, `retain(length)`, `delete(length)`, `concat(edit)`, `build()`.
 
-### `@b9g/revise/history.js`
-
-**`EditHistory`** — Which edits undo and redo take back, as groups of edit
-ids in an `EditableState`'s log. Consecutive simple edits, such as typing,
-go in one group until a checkpoint. `EditableState` drives it; you rarely
-need it directly.
-
-- `append(edit, id, mark?): void` — Record a local edit with its id in the log. Consecutive simple edits join the current group; complex edits (multiple operations) start a new one.
-- `checkpoint(): void` — Close the current group.
-- `undo(revert): boolean` and `redo(revert): boolean` — Take the latest group back or forward with `revert(group)`, which applies the change and returns `{id, edit, mark}`, or `null` if nothing is left to take back, in which case the next group is tried.
-- `canUndo(): boolean`, `canRedo(): boolean` — Whether there are groups on the stacks.
-- `current`, `undoStack`, `redoStack` — The groups: `{ids, edits, edit, mark}`.
-
-### `@b9g/revise/keyer.js`
-
-**`Keyer`** — Assigns stable integer keys to text positions and keeps them in
-sync as edits are applied. Use `keyAt(index)` to get a stable key for the
-character at a given index, then call `transform(edit)` after each edit to
-update all key positions.
-
-- `keyAt(index): number` — Get or create a stable key for a text position.
-- `transform(edit): void` — Update all key positions after an edit.
-
 ### `@b9g/revise/state.js`
 
 **`EditableState`** — A framework-agnostic state coordinator that ties
@@ -153,7 +130,8 @@ together value, keyer, history, and selection.
 
 - `value: string` — The current text.
 - `keyer: Keyer` — The keyer for stable line keys.
-- `history: EditHistory` — The undo/redo history.
+- `history: EditHistory` — Which edits undo and redo take back, as groups of
+  edit ids. The state drives it; you rarely need it directly.
 - `selection: SelectionRange | undefined` — Selection computed from the last edit.
 - `applyEdit(edit, options?): void` — Apply an edit, updating value/keyer/history/selection.
 - `setValue(newValue, options?): void` — Set a new value by diffing against the current value.
@@ -163,6 +141,13 @@ together value, keyer, history, and selection.
 - `canRedo(): boolean`
 - `checkpoint(): void` — Break the current edit group.
 - `reset(value?): void` — Reset all state.
+
+**`Keyer`** — Assigns stable integer keys to text positions and keeps them in
+sync as edits are applied. An `EditableState` has one; make your own if you
+hold the text some other way.
+
+- `keyAt(index): number` — Get or create a stable key for a text position.
+- `transform(edit): void` — Update all key positions after an edit.
 
 #### Collaboration
 
@@ -270,7 +255,7 @@ which reconnect are sent what they missed and resend what they made
 offline, and the server trims its log and forgets clients which stay away
 too long. Edits travel, and are stored, in the binary format below. The
 server keeps every edit for good, and signs checkpoints into the history
-(see `@b9g/revise/provenance.js`); `/history` downloads it, and
+(see Provenance, below); `/history` downloads it, and
 `bun examples/server/verify.ts http://localhost:3000` checks it. Run it with
 `npm run example:server` and open http://localhost:3000 in several windows.
 
@@ -325,7 +310,7 @@ socket.onmessage = (event) => {
   and `new MessageDecoder({onCheckpoint})` calls `onCheckpoint(checkpoint,
   messagesBefore)` for each one it reads. Readers without it skip them.
 
-### `@b9g/revise/provenance.js`
+#### Provenance
 
 A document's history is evidence of how it was written: every edit, deleted
 text included, with when it was made and how (typed, pasted, autocorrected).
@@ -347,7 +332,7 @@ import {
   generateCheckpointKeys,
   HistoryChain,
   verifyHistory,
-} from "@b9g/revise/provenance.js";
+} from "@b9g/revise/format.js";
 
 // On the server: chain each message as the history keeps it.
 const keys = await generateCheckpointKeys();

@@ -10,7 +10,7 @@
  */
 import {readFileSync} from "node:fs";
 
-import {verifyHistory} from "../../src/provenance.ts";
+import {verifyHistory} from "../../src/format.ts";
 
 const source = process.argv[2];
 if (!source) {

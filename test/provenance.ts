@@ -2,14 +2,14 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {Edit} from "../src/edit";
-import {MessageEncoder} from "../src/format";
 import {
 	generateCheckpointKeys,
 	HistoryChain,
+	MessageEncoder,
 	verifyHistory,
 	verifySignature,
-} from "../src/provenance";
-import type {Checkpoint} from "../src/provenance";
+} from "../src/format";
+import type {Checkpoint} from "../src/format";
 import {EditableState} from "../src/state";
 import type {StateMessage} from "../src/state";
 

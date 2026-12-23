@@ -9,9 +9,9 @@
  * and the server signs the result with ECDSA on P-256 over SHA-256. See
  * docs/format.md for the exact bytes.
  */
-import {decodeMessages, encodeMessages, MessageDecoder} from "./format.js";
-import type {Checkpoint} from "./format.js";
-import type {StateMessage} from "./merge.js";
+import {decodeMessages, encodeMessages, MessageDecoder} from "./codec.js";
+import type {Checkpoint} from "./codec.js";
+import type {StateMessage} from "./message.js";
 
 export type {Checkpoint};
 

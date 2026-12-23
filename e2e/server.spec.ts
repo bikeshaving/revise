@@ -6,7 +6,7 @@ import {join} from "node:path";
 import {expect, test} from "@playwright/test";
 import type {Browser, Page} from "@playwright/test";
 
-import {verifyHistory} from "../src/provenance.ts";
+import {verifyHistory} from "../src/format.ts";
 
 const port = (Number(process.env.PORT) || 3456) + 1;
 const url = `http://localhost:${port}/`;

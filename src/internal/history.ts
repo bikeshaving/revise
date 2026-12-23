@@ -1,5 +1,5 @@
 import {Edit} from "./edit.js";
-import type {EditId} from "./merge.js";
+import type {EditId} from "./message.js";
 
 /**
  * An edit equal to `edit` whose strings share nothing with any other string.

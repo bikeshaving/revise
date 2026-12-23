@@ -19,16 +19,6 @@
       "import": "./dist/contentarea.js",
       "require": "./dist/contentarea.cjs"
     },
-    "./keyer.js": {
-      "types": "./dist/keyer.d.ts",
-      "import": "./dist/keyer.js",
-      "require": "./dist/keyer.cjs"
-    },
-    "./history.js": {
-      "types": "./dist/history.d.ts",
-      "import": "./dist/history.js",
-      "require": "./dist/history.cjs"
-    },
     "./state.js": {
       "types": "./dist/state.d.ts",
       "import": "./dist/state.js",
@@ -38,11 +28,6 @@
       "types": "./dist/format.d.ts",
       "import": "./dist/format.js",
       "require": "./dist/format.cjs"
-    },
-    "./provenance.js": {
-      "types": "./dist/provenance.d.ts",
-      "import": "./dist/provenance.js",
-      "require": "./dist/provenance.cjs"
     },
     ".": {
       "types": "./dist/contentarea.d.ts",
@@ -58,16 +43,6 @@
       "types": "./dist/edit.d.ts",
       "import": "./dist/edit.js",
       "require": "./dist/edit.cjs"
-    },
-    "./history": {
-      "types": "./dist/history.d.ts",
-      "import": "./dist/history.js",
-      "require": "./dist/history.cjs"
-    },
-    "./keyer": {
-      "types": "./dist/keyer.d.ts",
-      "import": "./dist/keyer.js",
-      "require": "./dist/keyer.cjs"
     },
     "./state": {
       "types": "./dist/state.d.ts",

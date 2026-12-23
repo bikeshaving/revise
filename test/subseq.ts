@@ -2,7 +2,7 @@ import fc from "fast-check";
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
-import * as Subseq from "../src/_subseq.js";
+import * as Subseq from "../src/internal/subseq.js";
 
 const test = suite("Subseq");
 
