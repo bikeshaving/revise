@@ -10,9 +10,10 @@
 import {createElement} from "@b9g/crank/crank.js";
 import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
-import {Editable, EditableState} from "@b9g/crankeditable";
+import {Editable} from "@b9g/crankeditable";
 import type {ContentAreaElement} from "@b9g/revise/contentarea.js";
 import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
+import {EditableState, TrimmedError} from "@b9g/revise/state.js";
 import type {StateMessage, StateVersion} from "@b9g/revise/state.js";
 
 import {covers, PROTOCOL} from "./protocol.ts";
@@ -377,6 +378,9 @@ function *Client(this: Context) {
 	let state: EditableState | undefined;
 	let id: string | undefined;
 	let welcomed = false;
+
+	/** Whether to start again from a snapshot of every edit. */
+	let whole = false;
 	let wanted = true;
 	let refused = "";
 
@@ -425,9 +429,21 @@ function *Client(this: Context) {
 				return;
 			}
 
-			for (const message of messages) {
-				link.json += jsonSize(message);
-				state?.receive(message);
+			try {
+				for (const message of messages) {
+					link.json += jsonSize(message);
+					state?.receive(message);
+				}
+			} catch (err) {
+				if (!(err instanceof TrimmedError)) {
+					throw err;
+				}
+
+				// Someone came back with an edit from before the snapshot this
+				// client joined from. Start again from a snapshot of everything.
+				whole = true;
+				attempts = 0;
+				link.kill();
 			}
 
 			return;
@@ -444,9 +460,20 @@ function *Client(this: Context) {
 				attempts = 0;
 				if ("snapshot" in data) {
 					id = data.id;
+					// The same copy, with its undo history, if it is starting again.
+					const last = state;
 					state = new EditableState({
 						id,
 						snapshot: data.snapshot,
+						saved:
+							last &&
+							{
+								id,
+								snapshot: data.snapshot,
+								history: last
+									.save()
+									.history.map((step) => ({...step, edit: undefined})),
+							},
 						// Each edit says when it was made, for the history.
 						now: Date.now,
 						send(message) {
@@ -461,6 +488,16 @@ function *Client(this: Context) {
 							}
 						},
 					});
+					whole = false;
+					if (last) {
+						for (const message of unconfirmed) {
+							state.receive(message);
+						}
+
+						confirm(data.snapshot.trimmed);
+						sendEdits(unconfirmed);
+						state.select(last.selection);
+					}
 				} else {
 					// What this client missed follows the welcome.
 					confirm(data.version);
@@ -505,6 +542,7 @@ function *Client(this: Context) {
 			id,
 			version: state && state.version,
 			reach: state && state.reach,
+			whole,
 		});
 	});
 	link.onClose = () => {

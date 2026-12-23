@@ -9,7 +9,7 @@ import {expect, test} from "@playwright/test";
 import {covers, PROTOCOL} from "../examples/server/protocol.ts";
 import type {ToClient} from "../examples/server/protocol.ts";
 import {MessageDecoder, MessageEncoder, verifyHistory} from "../src/format.ts";
-import {EditableState} from "../src/state.ts";
+import {EditableState, TrimmedError} from "../src/state.ts";
 import type {StateMessage} from "../src/state.ts";
 
 const port = (Number(process.env.PORT) || 3456) + 60;
@@ -48,6 +48,9 @@ class Typist {
 	socket: WebSocket | undefined;
 	stopped: boolean;
 
+	/** Whether to start again from a snapshot of every edit. */
+	whole: boolean;
+
 	constructor() {
 		this.state = undefined;
 		this.unconfirmed = [];
@@ -55,6 +58,7 @@ class Typist {
 		this.shown = [];
 		this.socket = undefined;
 		this.stopped = false;
+		this.whole = false;
 	}
 
 	connect(): void {
@@ -78,13 +82,21 @@ class Typist {
 					id: state?.id,
 					version: state?.version,
 					reach: state?.reach,
+					whole: this.whole,
 				}),
 			);
 		};
 		socket.onmessage = ({data}) => {
 			if (typeof data !== "string") {
 				for (const message of decoder.decode(new Uint8Array(data))) {
-					this.state!.receive(message);
+					try {
+						this.state!.receive(message);
+					} catch (err) {
+						if (!(err instanceof TrimmedError)) throw err;
+						this.whole = true;
+						socket.close();
+						return;
+					}
 					this.shown.push(message.id.join("@"));
 				}
 				return;
@@ -95,7 +107,18 @@ class Typist {
 				throw new Error(reply.reason);
 			} else if ("snapshot" in reply) {
 				welcomed = true;
+				const last = this.state;
+				this.whole = false;
 				this.state = new EditableState({
+					saved:
+						last &&
+						{
+							id: reply.id,
+							snapshot: reply.snapshot,
+							history: last
+								.save()
+								.history.map((step) => ({...step, edit: undefined})),
+						},
 					id: reply.id,
 					snapshot: reply.snapshot,
 					undoLimit: 5,
@@ -104,6 +127,8 @@ class Typist {
 						this.post(message);
 					},
 				});
+				for (const message of this.unconfirmed) this.state.receive(message);
+				post(this.unconfirmed);
 			} else {
 				this.unconfirmed = this.unconfirmed.filter((message) => {
 					const isSaved = covers(reply.version, message.id);
@@ -154,7 +179,7 @@ test("nothing anyone saw is lost when the server is killed", async () => {
 		for (const typist of typists) typist.connect();
 		const typing = setInterval(() => {
 			typists.forEach((typist, i) => typist.type("xyz"[i]));
-		}, 4);
+		}, 15);
 		const reporting = setInterval(() => {
 			for (const typist of typists) typist.report();
 		}, 50);

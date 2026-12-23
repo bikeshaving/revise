@@ -93,6 +93,10 @@ objects.
 - `selectionDirection: SelectionDirection`
 - `getSelectionRange(): SelectionRange`
 - `setSelectionRange(start, end, direction?): void`
+- `composing: boolean` — Whether the user is composing text with an input
+  method, as for Japanese or Chinese. The change arrives as one `contentchange`
+  when they are done; changing the DOM or the selection before then cuts the
+  composition short.
 - `indexAt(node, offset): number` — Convert a DOM position to a text index.
 - `nodeOffsetAt(index): [Node | null, number]` — Convert a text index to a DOM position.
 - `source(name): boolean` — Tag the next DOM mutation cycle so `contentchange` events include a `source` property. Returns `true` if content changed.
@@ -182,11 +186,16 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   is good evidence of how a document was written, and also says a good deal
   about who is typing.
 - `receive(message): Edit | null` — Apply an edit from another copy. Returns
-  the change it made to this one, or null if it made none. The selection moves with the text around it
+  the change it made to this one, or null if it made none. Throws a
+  `TrimmedError` for one which needs edits that `trim()` discarded. The selection moves with the text around it
   instead of jumping to the remote change.
 - `select(selection)` — Record where the selection is, so that remote edits
   move it from there. `Editable` from `@b9g/crankeditable` does this for
   you; call it yourself if you render the document another way.
+- `pause()` and `resume(): Edit | null` — Hold the edits received in between,
+  so that the text stays as it is while an input method is composing.
+  `Editable` does this for you. If you render the document another way, leave
+  the page and its selection alone while `area.composing` is true.
 - `undo()` and `redo()` take back this copy's own edits where that text is
   now, and leave everyone else's in place. Undo sends a revert, which every
   copy applies: what the edits inserted is hidden, and what they deleted
@@ -262,7 +271,11 @@ reach it, that part can go:
   says what it had seen. Every copy of the document must be accounted for one
   way or the other, or nothing is discarded. A state which has never had
   company can trim with no versions.
-- `snapshot(): StateSnapshot` — The document as `{base, trimmed, messages}`:
+- `TrimmedError` — What `receive()` throws for an edit made before some of
+  what was trimmed, such as one made offline by someone who was forgotten too
+  soon. The copy has to start again from a snapshot which has those edits, so
+  something, such as a server, should keep the whole history.
+- `snapshot(): StateSnapshot` — The document as `{base, trimmed, heads, messages}`:
   the text with exactly the trimmed edits, which is the same for every copy
   trimmed to that version, and every other edit as the message which carried
   it. It is plain data, which stores as rows: a base for each version trimmed

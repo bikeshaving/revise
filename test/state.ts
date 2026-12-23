@@ -1201,4 +1201,38 @@ collabTest("everyone agrees where everyone is", () => {
 	}
 });
 
+collabTest("a paused copy holds what it receives until it resumes", () => {
+	const {states: [a, b], sync} = network("ab", ["a", "b"]);
+	a.pause();
+	b.applyEdit(new Edit([0, "", ">> ", 2]));
+	b.applyEdit(new Edit([5, "", "!", 5]));
+	sync();
+	Assert.is(a.value, "ab");
+	a.applyEdit(new Edit([1, "", "x", 2]));
+	a.select({start: 2, end: 2, direction: "none"});
+	Assert.is(a.resume()!.apply("axb"), ">> axb!");
+	Assert.is(a.value, ">> axb!");
+	Assert.is(a.selection!.start, 5);
+	Assert.is(a.resume(), null);
+	sync();
+	Assert.is(b.value, a.value);
+});
+
+collabTest("the state is up to date when it sends an edit", () => {
+	const seen: Array<[value: string, undo: boolean, redo: boolean]> = [];
+	const state: EditableState = new EditableState({
+		send: () => seen.push([state.value, state.canUndo(), state.canRedo()]),
+	});
+	state.applyEdit(new Edit([0, "", "a", 0]));
+	Assert.ok(state.canUndo());
+	state.undo();
+	Assert.ok(state.canRedo());
+	state.redo();
+	Assert.equal(seen, [
+		["a", true, false],
+		["", false, true],
+		["a", true, false],
+	]);
+});
+
 collabTest.run();

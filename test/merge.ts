@@ -16,6 +16,7 @@ import {
 	trimLog,
 } from "../src/internal/merge";
 import type {Log, StateSnapshot} from "../src/internal/merge";
+import {TrimmedError} from "../src/internal/message";
 import type {EditId, StateMessage, StateVersion} from "../src/internal/message";
 
 const test = suite("Merging");
@@ -1306,6 +1307,40 @@ test("concurrent edits which change nothing in an empty document", () => {
 	Assert.is(a.revert([m1.id]), null);
 	Assert.is(a.value, "");
 	Assert.is(b.value, "");
+});
+
+test("a message which needs trimmed edits throws, and changes nothing", () => {
+	const a = new Copy("a", "ab");
+	const b = new Copy("b", "ab");
+	const first = a.edit(new Edit([2, "", "1", 2]));
+	const second = a.edit(new Edit([3, "", "2", 3]));
+	b.receive(first);
+	b.receive(second);
+	// Made before `b` had seen either.
+	const old = new Copy("c", "ab").edit(new Edit([0, "", "c", 2]));
+	const undo = new Copy("d", "ab");
+	undo.receive(first);
+	undo.receive(second);
+	const revert = undo.revert([first.id])!.message;
+	const next = undo.edit(new Edit([0, "", "d", 3]));
+	const fresh = a.edit(new Edit([0, "", "a", 4]));
+	b.forget("a");
+	Assert.is(b.trim(), 2);
+	Assert.throws(() => b.receive(old), (err: Error) => err instanceof
+		TrimmedError);
+	Assert.throws(() => b.receive(revert), (err: Error) => err instanceof
+		TrimmedError);
+	Assert.is(b.value, "ab12");
+	Assert.is(b.receive(next), null);
+
+	// The same goes for a copy which joins from what is left, which also takes
+	// one which had seen it all.
+	const joined = Copy.from("e", b.snapshot());
+	Assert.equal(b.snapshot().heads, [[2, "a"]]);
+	Assert.throws(() => joined.receive(old), (err: Error) => err instanceof
+		TrimmedError);
+	joined.receive(fresh);
+	Assert.is(joined.value, "aab12");
 });
 
 test.run();

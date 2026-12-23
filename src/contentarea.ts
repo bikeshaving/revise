@@ -29,11 +29,6 @@ export class ContentAreaElement extends HTMLElement {
 		super();
 		this[_cache] = new Map();
 		this[_observer] = new MutationObserver((records) => {
-			if (this[_compositionBuffer]) {
-				// Buffer mutations during composition but still process them to keep cache in sync
-				this[_compositionBuffer].push(...records);
-			}
-
 			validate(this, records);
 		});
 		this[_onselectionchange] = () => {
@@ -59,6 +54,15 @@ export class ContentAreaElement extends HTMLElement {
 	get value(): string {
 		validate(this);
 		return this[_staleValue] == null ? this[_value] : this[_staleValue];
+	}
+
+	/**
+	 * Whether the user is composing text with an input method. Until they are
+	 * done there is no contentchange event for it, and changing the DOM or the
+	 * selection would cut the composition short.
+	 */
+	get composing(): boolean {
+		return this[_compositionBuffer] !== undefined;
 	}
 
 	get selectionStart(): number {
@@ -136,29 +140,26 @@ export class ContentAreaElement extends HTMLElement {
 		});
 
 		const processComposition = () => {
-			if (
-				this[_compositionBuffer] &&
-				this[_compositionBuffer].length > 0 &&
-				this[_compositionStartValue] !== undefined &&
-				this[_compositionSelectionRange] !== undefined
-			) {
-				const edit = Edit.diff(
-					this[_compositionStartValue],
-					this[_value],
-					this[_compositionSelectionRange].start,
-				);
+			processCompositionTimeout = undefined;
+			if (this[_compositionBuffer] && this.isConnected) {
+				validate(this);
+			}
+
+			const mutations = this[_compositionBuffer];
+			const startValue = this[_compositionStartValue];
+			const startRange = this[_compositionSelectionRange];
+			this[_compositionBuffer] = undefined;
+			this[_compositionStartValue] = undefined;
+			this[_compositionSelectionRange] = undefined;
+			if (mutations?.length && startValue !== undefined && startRange) {
+				const edit = Edit.diff(startValue, this[_value], startRange.start);
 				const ev = new ContentEvent("contentchange", {
-					detail: {edit, source: null, mutations: this[_compositionBuffer]},
+					detail: {edit, source: null, mutations},
 				});
 				this.dispatchEvent(ev);
 				this[_staleValue] = undefined;
 				this[_staleSelectionRange] = undefined;
 			}
-
-			this[_compositionBuffer] = undefined;
-			this[_compositionStartValue] = undefined;
-			this[_compositionSelectionRange] = undefined;
-			processCompositionTimeout = undefined;
 		};
 
 		this.addEventListener("compositionend", () => {
@@ -360,6 +361,12 @@ function validate(
 		throw new Error(
 			"ContentArea cannot be read before it is inserted into the DOM",
 		);
+	}
+
+	if (source !== PreventDefaultSource) {
+		// Whoever takes the records during a composition, all of them are kept,
+		// so that preventDefault() can put everything back at the end of it.
+		_this[_compositionBuffer]?.push(...records);
 	}
 
 	if (!invalidate(_this, records)) {

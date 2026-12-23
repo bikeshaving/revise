@@ -17,7 +17,7 @@
 import type {EditId, StateSnapshot, StateVersion} from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 6;
+export const PROTOCOL = 7;
 
 /**
  * The first message on every connection is a hello. A new client sends no
@@ -32,6 +32,13 @@ export type ToServer =
 		id?: string;
 		version?: StateVersion;
 		reach?: EditId;
+
+		/**
+		 * The client joined from a snapshot which had been trimmed, and has come
+		 * across an edit made before some of what was trimmed. It needs all of
+		 * the edits, as a snapshot, to carry on from.
+		 */
+		whole?: boolean;
 	} |
 
 	/**

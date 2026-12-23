@@ -79,6 +79,18 @@ export interface StatePresence {
  */
 export type StateVersion = Record<string, number>;
 
+/**
+ * Thrown for a message which a copy has trimmed too much of its log to take:
+ * its author had not seen all of what was discarded, or it reverts some of it.
+ * The copy has to start again from a snapshot which still has those edits.
+ */
+export class TrimmedError extends Error {
+	constructor([clock, site]: EditId) {
+		super(`Edit ${clock}@${site} needs edits which this copy has trimmed`);
+		this.name = "TrimmedError";
+	}
+}
+
 export function compareIds(a: EditId, b: EditId): number {
 	return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }

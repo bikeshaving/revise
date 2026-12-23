@@ -16,7 +16,7 @@ import type {ServerWebSocket} from "bun";
 
 import {encodeMessages, HistoryChain} from "../../src/format.ts";
 import type {MessageDecoder, MessageEncoder} from "../../src/format.ts";
-import {EditableState} from "../../src/state.ts";
+import {EditableState, TrimmedError} from "../../src/state.ts";
 import type {
 	EditId,
 	StateMessage,
@@ -228,6 +228,15 @@ export class Document {
 			try {
 				fresh.push(this.takeIn(batches[i]));
 			} catch (err) {
+				if (err instanceof TrimmedError) {
+					// It was made before some edit which the server has trimmed since,
+					// such as while its author was away. The history has them all.
+					await this.load(true);
+					fresh.length = 0;
+					i = -1;
+					continue;
+				}
+
 				// No copy would send this. The state may be partway through it, so
 				// it goes, and the others' edits are taken in again without it.
 				console.error(err);
@@ -431,8 +440,20 @@ export class Document {
 		this.away.delete(data.id);
 		this.versions.set(data.id, version);
 		this.reaches.set(data.id, data.reach);
-		if (!includes(version, this.state.trimmed)) {
+		if (data.whole || !includes(version, this.state.trimmed)) {
 			await this.load(true);
+		}
+
+		if (data.whole) {
+			socket.data.id = data.id;
+			this.versions.set(data.id, this.state.version);
+			send(socket, {
+				type: "welcome",
+				id: data.id,
+				snapshot: this.state.snapshot(),
+			});
+			this.sendPresences(socket);
+			return;
 		}
 
 		const {store} = this.options;

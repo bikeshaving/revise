@@ -206,6 +206,35 @@ test.describe("Collaboration server", () => {
 		expect(await converged([a, b], ["inflight "])).toMatch(/^inflight /);
 	});
 
+	test("a client which joined after a trim takes an edit from before it", async (
+		{browser},
+	) => {
+		test.setTimeout(60_000);
+		const a = await client(browser);
+		await typeAt(a, 0, "one ");
+		await expect(a.locator(".status")).not.toContainText("unconfirmed");
+		await a.getByRole("button", {name: "Go offline"}).click();
+		await typeAt(a, 0, "offline ");
+		// Someone else writes, and leaves, and the server forgets them both.
+		const b = await client(browser);
+		await typeAt(b, 0, "two ");
+		await expect(b.locator(".status")).not.toContainText("unconfirmed");
+		await b.context().close();
+		opened.splice(opened.indexOf(b), 1);
+		await expect
+			.poll(async () => (await serverState(a)).size, {timeout: 20_000})
+			.toBe(0);
+		const c = await client(browser);
+		await typeAt(c, (await value(c)).length - 1, " mine");
+		await a.getByRole("button", {name: "Go online"}).click();
+		const text = await converged([a, c], ["offline ", "one ", "two ", " mine"]);
+		await expect.poll(() => serverValue(a)).toBe(text);
+		// It is the same copy as before, with its undo history.
+		await c.getByRole("button", {name: "Undo"}).click();
+		await expect.poll(() => value(a)).toBe(text.replace(" mine", ""));
+		await expect.poll(() => value(c)).toBe(text.replace(" mine", ""));
+	});
+
 	test("the history is signed, and says how its text arrived", async ({
 		browser,
 	}) => {

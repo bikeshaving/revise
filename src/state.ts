@@ -17,7 +17,7 @@ import {
 	trimLog,
 } from "./internal/merge.js";
 import type {Log, StateSnapshot} from "./internal/merge.js";
-import {checkPresence, compareIds} from "./internal/message.js";
+import {checkPresence, compareIds, TrimmedError} from "./internal/message.js";
 import type {
 	EditId,
 	StateMessage,
@@ -35,6 +35,7 @@ const _foreign = Symbol.for("EditableState._foreign");
 const _generation = Symbol.for("EditableState._generation");
 const _canRevertCache = Symbol.for("EditableState._canRevertCache");
 const _canRevert = Symbol.for("EditableState._canRevert");
+const _step = Symbol.for("EditableState._step");
 const _revert = Symbol.for("EditableState._revert");
 const _hint = Symbol.for("EditableState._hint");
 const _author = Symbol.for("EditableState._author");
@@ -42,6 +43,7 @@ const _share = Symbol.for("EditableState._share");
 const _shown = Symbol.for("EditableState._shown");
 const _seq = Symbol.for("EditableState._seq");
 const _peers = Symbol.for("EditableState._peers");
+const _held = Symbol.for("EditableState._held");
 const _early = Symbol.for("EditableState._early");
 const _announce = Symbol.for("EditableState._announce");
 const _place = Symbol.for("EditableState._place");
@@ -49,7 +51,7 @@ const _movePeers = Symbol.for("EditableState._movePeers");
 
 export type {SelectionRange};
 export type {EditId, StateMessage, StatePresence, StateSnapshot, StateVersion};
-export {Keyer};
+export {Keyer, TrimmedError};
 export type {EditHistory, HistoryGroup};
 
 export function selectionRangeFromEdit(edit: Edit): SelectionRange | undefined {
@@ -339,6 +341,9 @@ export class EditableState {
 	/** The latest presence from each copy which came before edits it had seen. */
 	declare [_early]: Map<string, StatePresence>;
 
+	/** The messages which have come while paused, or null if it is not. */
+	declare [_held]: StateMessage[] | null;
+
 	constructor(options?: EditableStateOptions) {
 		const saved = options?.saved;
 		const snapshot = saved ? saved.snapshot : options?.snapshot;
@@ -396,6 +401,7 @@ export class EditableState {
 		this[_seq] = 0;
 		this[_peers] = new Map();
 		this[_early] = new Map();
+		this[_held] = null;
 		this[_foreign] = 0;
 		this[_generation] = 0;
 		this[_canRevertCache] = {generation: -1, results: new Map()};
@@ -504,9 +510,6 @@ export class EditableState {
 		let message: StateMessage | undefined;
 		if (edit.parts.length > 1) {
 			message = addEdit(this[_log], edit);
-			if (this[_send]) {
-				this[_send](message, source);
-			}
 		}
 
 		this[_keyer].transform(edit);
@@ -521,6 +524,10 @@ export class EditableState {
 		this[_selection] = selectionRangeFromEdit(edit);
 		this[_movePeers](edit, this.id);
 		this[_source] = source ?? null;
+		// Last, because whoever sends it may look at the state.
+		if (message) {
+			this[_send]?.(message, source);
+		}
 	}
 
 	/**
@@ -529,10 +536,19 @@ export class EditableState {
 	 * none: the message had come before, or is waiting for one it depends on,
 	 * or others had already made its change.
 	 *
+	 * Throws a TrimmedError if the message needs edits which `trim()` has
+	 * discarded, as one from a copy which was forgotten too soon can. This copy
+	 * then has to start again from a snapshot which has them.
+	 *
 	 * The selection moves with the text around it, instead of jumping to the
 	 * remote change, and the history keeps its place.
 	 */
 	receive(message: StateMessage): Edit | null {
+		if (this[_held]) {
+			this[_held].push(message);
+			return null;
+		}
+
 		const edit = receiveMessage(this[_log], message, ({id}, change) => {
 			this[_movePeers](change, id[1]);
 		});
@@ -555,6 +571,34 @@ export class EditableState {
 
 		this[_source] = "remote";
 		return caretAfter(edit) ? edit : null;
+	}
+
+	/**
+	 * Holds the messages given to `receive()` until `resume()`, so that only
+	 * this copy's own edits change the value: for while an input method is
+	 * composing, when the text on the page cannot change under it. Edits made
+	 * meanwhile merge with those held as if they had been made at once.
+	 */
+	pause(): void {
+		this[_held] ??= [];
+	}
+
+	/**
+	 * Takes the messages held since `pause()`. Returns the change they made to
+	 * the value, or null if there was none.
+	 */
+	resume(): Edit | null {
+		const held = this[_held] ?? [];
+		this[_held] = null;
+		let change: Edit | null = null;
+		for (const message of held) {
+			const edit = this.receive(message);
+			if (edit) {
+				change = change ? change.compose(edit) : edit;
+			}
+		}
+
+		return change;
 	}
 
 	/**
@@ -629,14 +673,12 @@ export class EditableState {
 	 * the value, or null if there was nothing to undo.
 	 */
 	undo(): Edit | null {
-		this[_generation]++;
-		return this[_history].undo((group) => this[_revert](group));
+		return this[_step]("undo");
 	}
 
 	/** Takes back the latest undo, in the same way. */
 	redo(): Edit | null {
-		this[_generation]++;
-		return this[_history].redo((group) => this[_revert](group));
+		return this[_step]("redo");
 	}
 
 	/**
@@ -675,6 +717,7 @@ export class EditableState {
 		this[_shown] = undefined;
 		this[_peers].clear();
 		this[_early].clear();
+		this[_held] &&= [];
 		this[_selection] = undefined;
 		this[_source] = "reset";
 	}
@@ -825,13 +868,30 @@ export class EditableState {
 		}
 	}
 
+	/** Undoes or redoes a step, and sends the revert which did it. */
+	[_step](kind: "undo" | "redo"): Edit | null {
+		this[_generation]++;
+		let message: StateMessage | undefined;
+		const edit = this[_history][kind]((group) => {
+			const result = this[_revert](group);
+			message = result?.message;
+			return result && {id: result.message.id, ...result};
+		});
+		// Last, as for an edit.
+		if (message) {
+			this[_send]?.(message);
+		}
+
+		return edit;
+	}
+
 	/**
-	 * Takes a group back, or forward again, by reverting its edits, and sends
-	 * the revert. Returns null if nothing was left of it to take back.
+	 * Takes a group back, or forward again, by reverting its edits. Returns
+	 * null if nothing was left of it to take back.
 	 */
 	[_revert](
 		group: HistoryGroup,
-	): {id: EditId; edit: Edit; mark: number} | null {
+	): {message: StateMessage; edit: Edit; mark: number} | null {
 		const result = revertEdits(
 			this[_log],
 			revertible(group),
@@ -842,15 +902,11 @@ export class EditableState {
 		}
 
 		const {message, edit} = result;
-		if (this[_send]) {
-			this[_send](message);
-		}
-
 		this[_keyer].transform(edit);
 		this[_selection] = selectionRangeFromEdit(edit);
 		this[_movePeers](edit, this.id);
 		this[_source] = "history";
-		return {id: message.id, edit, mark: this[_foreign]};
+		return {message, edit, mark: this[_foreign]};
 	}
 
 	/**

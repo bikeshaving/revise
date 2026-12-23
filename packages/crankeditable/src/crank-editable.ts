@@ -1,4 +1,4 @@
-import {createElement} from "@b9g/crank/crank.js";
+import {Copy, createElement} from "@b9g/crank/crank.js";
 import type {
 	Children,
 	Context,
@@ -9,6 +9,7 @@ import {
 	type ContentEvent,
 } from "@b9g/revise/contentarea.js";
 import type {SelectionRange} from "@b9g/revise/contentarea.js";
+import {Edit} from "@b9g/revise/edit.js";
 import {EditableState} from "@b9g/revise/state.js";
 
 export type {SelectionRange};
@@ -70,6 +71,11 @@ export function *Editable(this: Context<EditableProps>, {
 	// connectedCallback calls validate() with source=null before this.after()
 	// can call el.source("render"). Skip that initial contentchange.
 	let initial = true;
+	// While an input method is composing, the page is left as it is, because
+	// any change to the text or the selection would cut the composition short.
+	// The state holds the edits of others until then. This is the state, and
+	// its value when the composition began.
+	let composition: {state: EditableState; value: string} | undefined;
 
 	const dispatchStateChange = () => {
 		this.dispatchEvent(new Event("statechange", {bubbles: true}));
@@ -96,10 +102,49 @@ export function *Editable(this: Context<EditableProps>, {
 		pendingSelection = target.getSelectionRange();
 
 		ev.preventDefault();
-		state.applyEdit(edit, input === undefined ? undefined : {source: input});
+		let applied = edit;
+		if (composition && composition.value !== state.value) {
+			// The program changed the value during the composition.
+			[applied] = edit.transform(Edit.diff(composition.value, state.value));
+		}
+
+		state.applyEdit(applied, input === undefined ? undefined : {source: input});
 		input = undefined;
+		if (composition) {
+			// The composition is over: this is what it wrote.
+			composition = undefined;
+			state.select(pendingSelection);
+			if (state.resume()) {
+				pendingSelection = state.selection;
+			}
+		}
+
 		lastEditSelection = pendingSelection;
 		dispatchStateChange();
+	});
+
+	this.addEventListener("compositionstart", () => {
+		if (!composition) {
+			composition = {state, value: state.value};
+			state.pause();
+		}
+	});
+	this.addEventListener("compositionend", () => {
+		// The area reports what was written a moment after this, unless nothing
+		// was, or another composition follows straight on.
+		setTimeout(() => setTimeout(() => {
+			if (composition && !area?.composing) {
+				const {state} = composition;
+				if (state.resume()) {
+					composition = undefined;
+					dispatchStateChange();
+				} else {
+					this.refresh(() => {
+						composition = undefined;
+					});
+				}
+			}
+		}));
 	});
 
 	const recordPendingMutations = () => {
@@ -139,6 +184,7 @@ export function *Editable(this: Context<EditableProps>, {
 	// keydown: Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Ctrl+Y
 	this.addEventListener("keydown", (ev: Event) => {
 		const kev = ev as KeyboardEvent;
+		if (kev.isComposing) return;
 		const mod = kev.metaKey || kev.ctrlKey;
 		if (!mod) return;
 
@@ -159,7 +205,7 @@ export function *Editable(this: Context<EditableProps>, {
 
 	// selectionchange: checkpoint when cursor moves without editing
 	const onselectionchange = () => {
-		if (!area) return;
+		if (!area || composition) return;
 
 		const sel = area.getSelectionRange();
 		if (liveSelectionRange(area)) {
@@ -179,9 +225,21 @@ export function *Editable(this: Context<EditableProps>, {
 	document.addEventListener("selectionchange", onselectionchange);
 	this.cleanup(() => {
 		document.removeEventListener("selectionchange", onselectionchange);
+		composition?.state.resume();
+		composition = undefined;
 	});
 
 	for ({state, children} of this) {
+		if (composition) {
+			if (composition.state === state) {
+				yield createElement(Copy);
+				continue;
+			}
+
+			composition.state.resume();
+			composition = undefined;
+		}
+
 		// After a remote edit, the state has moved the selection with the text
 		// around it; the DOM still has it at the old index.
 		const live = area && liveSelectionRange(area);

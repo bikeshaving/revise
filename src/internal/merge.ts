@@ -1,5 +1,5 @@
 import {Edit} from "../edit.js";
-import {checkClock, compareIds} from "./message.js";
+import {checkClock, compareIds, TrimmedError} from "./message.js";
 import type {
 	EditId,
 	StateMessage,
@@ -22,6 +22,9 @@ export interface StateSnapshot {
 
 	/** The edits which `base` holds, as a version. */
 	trimmed: StateVersion;
+
+	/** The latest of those edits: the ones which none of the others had seen. */
+	heads: EditId[];
 
 	/**
 	 * Every other edit, as the message which carried it, in the order of
@@ -182,6 +185,12 @@ export interface Hold {
 
 /** How many edits a hold keeps on either side at first. */
 const MIN_HOLD = 32;
+
+/**
+ * How many times its size a hold can grow to, as edits come after it, before
+ * it lets go of the oldest.
+ */
+const MAX_HOLD = 8;
 
 function keyOf(id: EditId): string {
 	return id[0] + "@" + id[1];
@@ -730,6 +739,9 @@ export interface Log {
 	/** For each copy, the highest clock of its edits which were trimmed. */
 	trimmed: Map<string, number>;
 
+	/** The trimmed edits which no other trimmed edit had seen. */
+	trimmedHeads: EditId[];
+
 	/** The union string for the end of the log. */
 	segments: Segment[];
 
@@ -759,6 +771,7 @@ export function createLog(id: string, value = ""): Log {
 		version: new Map(),
 		latest: new Map(),
 		trimmed: new Map(),
+		trimmedHeads: [],
 		segments: plain(value),
 		live: [],
 		folded: new Map(),
@@ -770,15 +783,17 @@ export function createLog(id: string, value = ""): Log {
 /** A log for a new copy, from another copy's snapshot. */
 export function joinLog(id: string, snapshot: StateSnapshot): Log {
 	const log = createLog(id, snapshot.base);
-	// The latest edit from each copy in the base is a head: an edit made on
-	// the base has seen them, and everything they had.
 	for (const other in snapshot.trimmed) {
 		const clock = snapshot.trimmed[other];
-		const head: EditId = [clock, other];
 		log.trimmed.set(other, clock);
 		log.version.set(other, clock);
-		log.heads.set(keyOf(head), head);
 		log.clock = Math.max(log.clock, clock);
+	}
+
+	// An edit made on the base has seen its heads, and everything they had.
+	log.trimmedHeads = snapshot.heads.slice();
+	for (const head of snapshot.heads) {
+		log.heads.set(keyOf(head), head);
 	}
 
 	for (const message of snapshot.messages) {
@@ -850,6 +865,10 @@ export function receiveMessage(
 				log.waiting.splice(i--, 1);
 			} else if (next.parents.every((parent) => hasEdit(log, parent))) {
 				log.waiting.splice(i--, 1);
+				if (isTrimmed(log, next)) {
+					throw new TrimmedError(next.id);
+				}
+
 				const step = integrate(log, next);
 				change = change ? change.compose(step) : step;
 				onStep?.(next, step);
@@ -859,6 +878,23 @@ export function receiveMessage(
 	}
 
 	return change;
+}
+
+/**
+ * Whether the log has lost what it takes to integrate a message: an edit which
+ * the author had not seen, or one which the message reverts.
+ *
+ * Every edit in the log had seen every one trimmed from it, because a trim
+ * only goes up to a checkpoint. So had a message with a parent in the log. One
+ * without had only if it follows every one of the last which were trimmed.
+ */
+function isTrimmed(log: Log, {parents, revert}: StateMessage): boolean {
+	return (
+		(!parents.some((parent) => entryOf(log, parent)) &&
+			!log.trimmedHeads.every(([clock, site]) =>
+				parents.some((parent) => parent[0] === clock && parent[1] === site))) ||
+		(revert ?? []).some((id) => hasEdit(log, id) && !entryOf(log, id))
+	);
 }
 
 /** Whether the edit with the given id is in the log, or was trimmed from it. */
@@ -894,6 +930,7 @@ export function snapshotLog(log: Log): StateSnapshot {
 	return {
 		base,
 		trimmed: Object.fromEntries(log.trimmed),
+		heads: log.trimmedHeads.slice(),
 		messages: [
 			// The log holds each copy's edits in order, so the previous edit
 			// from a copy is the last one passed.
@@ -1001,9 +1038,16 @@ export function trimLog(
 	// them needs to stay live.
 	const folding = new Set<Entry>();
 	const discarded = new Set<Entry>();
+	const heads = new Map(log.trimmedHeads.map((head) => [keyOf(head), head]));
 	for (const entry of log.entries.splice(0, k)) {
 		discarded.add(entry);
 		const [clock, site] = entry.id;
+		for (const parent of entry.parents ??
+			[[log.trimmed.get(site)!, site] as EditId]) {
+			heads.delete(keyOf(parent));
+		}
+
+		heads.set(keyOf(entry.id), entry.id);
 		if ((log.trimmed.get(site) ?? 0) < clock) {
 			log.trimmed.set(site, clock);
 		}
@@ -1021,6 +1065,8 @@ export function trimLog(
 			folding.add(entry);
 		}
 	}
+
+	log.trimmedHeads = Array.from(heads.values());
 
 	// A checkpoint splits the edits by when they arrived as well.
 	log.order = log.order.filter((entry) => !discarded.has(entry));
@@ -1450,10 +1496,6 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 	} else if (entry.reverts !== null) {
 		change = changeOf(log.segments, entry);
 		log.live.push(entry);
-		// To redo, this is what will be reverted.
-		if (log.hold && entry.reverts.some((e) => log.hold!.entries.has(e))) {
-			log.hold.entries.add(entry);
-		}
 	} else if (direct) {
 		lift(log.segments, entry, true);
 		change = new Edit(entry.edit!);
@@ -1474,8 +1516,20 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 			(change.parts[i] as string).length;
 	}
 
-	if (log.hold && !message.revert && ++log.hold.idle > log.hold.size) {
+	const {hold} = log;
+	if (hold && !message.revert && ++hold.idle > hold.size) {
 		log.hold = null;
+	} else if (hold && entry.live) {
+		// The next revert may be of this one: a redo, or an undo of what was
+		// typed since the last.
+		hold.entries.add(entry);
+		for (const oldest of hold.entries) {
+			if (hold.entries.size <= MAX_HOLD * hold.size) {
+				break;
+			}
+
+			hold.entries.delete(oldest);
+		}
 	}
 
 	settle(log);

@@ -260,9 +260,9 @@ export class Store {
 		document: string,
 	): Promise<{count: number; snapshot: StateSnapshot} | undefined> {
 		const row = await this.db.get(Snapshots, document);
-		return row
-			? {count: row.count, snapshot: JSON.parse(row.snapshot)}
-			: undefined;
+		const snapshot: StateSnapshot | undefined = row && JSON.parse(row.snapshot);
+		// One from before snapshots had heads is no use, and no loss.
+		return row && snapshot?.heads ? {count: row.count, snapshot} : undefined;
 	}
 
 	/**
