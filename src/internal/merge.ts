@@ -913,12 +913,23 @@ export function snapshotLog(log: Log): StateSnapshot {
 	let base = readValue(log);
 	const order = log.order;
 	if (order.length) {
-		let changes = new Edit(order[0].applied);
-		for (let i = 1; i < order.length; i++) {
-			changes = changes.compose(new Edit(order[i].applied));
+		// In pairs, then pairs of those: one after another would go over all of
+		// the changes so far for each edit.
+		let changes = order.map((entry) => new Edit(entry.applied));
+		while (changes.length > 1) {
+			const composed: Edit[] = [];
+			for (let i = 0; i < changes.length; i += 2) {
+				composed.push(
+					i + 1 < changes.length
+						? changes[i].compose(changes[i + 1])
+						: changes[i],
+				);
+			}
+
+			changes = composed;
 		}
 
-		base = unapply(changes, base);
+		base = unapply(changes[0], base);
 	}
 
 	// The previous edit from each copy, for entries which leave it implied.
