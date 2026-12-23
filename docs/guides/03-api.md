@@ -262,7 +262,7 @@ socket.onmessage = (event) => {
 
 - **`select(undefined)`** shows the others no selection.
 
-When a copy disconnects, whoever notices tells the others by sending its last presence with no selection: `{...state.presence(id), selection: null}`.
+- **`removePeer(id): StatePresence | undefined`** — Stop showing a copy which has disconnected. Returns the presence which says so, for whoever noticed to send to the others, or undefined if it showed none. It shows again if it comes back, and its edits are still expected. If it has left for good, call `forget(id)` as well.
 
 ### Joining
 
@@ -283,6 +283,19 @@ Do not combine a copy's own edits with `compose()` while messages arrive: an edi
 ```js
 const carol = new EditableState({id: "carol", snapshot: alice.snapshot()});
 ```
+
+**Sharing a document which is already open** needs nothing from the state but callbacks which look up the connection each time:
+
+```ts
+let room: Room | undefined;
+const state = new EditableState({
+  value,
+  send: (message) => room?.send(message),
+  share: (presence) => room?.share(presence),
+});
+```
+
+Give those when you make the state, and set `room` whenever sharing starts. The first thing to send is a `snapshot()` for a new copy, or `since(version)` for one which was here before, then `presence()`, if there is one. Set `room` in the same turn, so that no edit falls between. The undo history carries on through all of it.
 
 ### Trimming
 

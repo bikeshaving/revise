@@ -256,9 +256,11 @@ socket.onmessage = (event) => {
   send to a copy which has just connected.
 - `select(undefined)` shows the others no selection.
 
-When a copy disconnects, whoever notices tells the others, by sending its last
-presence with no selection: `{...state.presence(id), selection: null}`. Names
-and colors are up to you: look them up by `id` or `author`.
+- `removePeer(id)` — Stops showing a copy which has disconnected. Returns the
+  presence which says so, for whoever noticed to send to the others. It shows
+  again if it comes back.
+
+Names and colors are up to you: look them up by `id` or `author`.
 
 **Trimming and joining.** A state keeps a log of edits so that it can place
 edits which arrive late, and undo old ones. Once no message still to come

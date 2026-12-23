@@ -366,11 +366,8 @@ export class Document {
 			}
 
 			this.away.set(id, Date.now());
-			const presence = this.state.presence(id);
-			if (presence) {
-				// It has left: the same presence, with no selection.
-				const left = {...presence, selection: null};
-				this.state.receivePresence(left);
+			const left = this.state.removePeer(id);
+			if (left) {
 				this.sendPresence(left);
 			}
 		});

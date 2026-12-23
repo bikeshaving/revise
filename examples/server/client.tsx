@@ -396,11 +396,17 @@ function *Client(this: Context) {
 	let encoder = new MessageEncoder();
 	let decoder = new MessageDecoder();
 
-	/** Shows the others nowhere, until the server says where they are. */
+	/**
+	 * Shows the others nowhere, until the server says where they are: those in
+	 * `peers`, and those whose presence is waiting for an edit.
+	 */
+	const others = new Set<string>();
 	const clearPeers = (): void => {
-		for (const {id} of state?.peers ?? []) {
-			state!.receivePresence({...state!.presence(id)!, selection: null});
+		for (const id of others) {
+			state?.removePeer(id);
 		}
+
+		others.clear();
 	};
 
 	const sendEdits = (messages: StateMessage[]): void => {
@@ -534,7 +540,10 @@ function *Client(this: Context) {
 		heard = Date.now();
 		encoder = new MessageEncoder();
 		decoder = new MessageDecoder({
-			onPresence: (presence) => state?.receivePresence(presence),
+			onPresence: (presence) => {
+				others.add(presence.id);
+				state?.receivePresence(presence);
+			},
 		});
 		link.send({
 			type: "hello",

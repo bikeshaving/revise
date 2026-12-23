@@ -686,20 +686,53 @@ export class EditableState {
 	 */
 	receivePresence(presence: StatePresence): boolean {
 		checkPresence(presence);
-		const {id, seq, selection} = presence;
+		const {id, seq, author, selection} = presence;
 		const peer = this[_peers].get(id);
-		const last = Math.max(peer?.seq ?? -1, this[_early].get(id)?.seq ?? -1);
+		const latest = this[_early].get(id) ?? peer;
+		const last = latest?.seq ?? -1;
 		// Anyone may say that a copy has left, by its last presence without the
 		// selection, and that it was there after all, by the presence itself.
 		if (
 			id === this.id ||
 			seq < last ||
-			(seq === last && !!selection === !!peer?.selection)
+			(seq === last && !!selection === !!latest?.selection)
 		) {
 			return false;
+		} else if (!selection) {
+			// It has nowhere to be placed, so no edit to wait for either.
+			this[_early].delete(id);
+			this[_peers].set(id, {seq, author, selection});
+			return !!peer?.selection;
 		}
 
 		return this[_place](presence);
+	}
+
+	/**
+	 * Stops showing where another copy's selection is, for when it has
+	 * disconnected. Returns the presence which says so, for whoever noticed to
+	 * send to the others, or undefined if the copy showed none.
+	 *
+	 * The copy may come back, and shows again with its next presence. Its edits
+	 * are still expected, so `trim()` keeps what it may not have seen: when it
+	 * has left for good, call `forget()` as well.
+	 */
+	removePeer(id: string): StatePresence | undefined {
+		const latest = this[_early].get(id) ?? this[_peers].get(id);
+		if (!latest || !(latest.selection || this[_peers].get(id)?.selection)) {
+			return undefined;
+		}
+
+		const {seq, author} = latest;
+		this[_early].delete(id);
+		this[_peers].set(id, {seq, author, selection: null});
+		return {
+			id,
+			seq,
+			parents: Array.from(this[_log].heads.values()),
+			selection: null,
+			...(author === undefined ? {} : {author}),
+		};
 	}
 
 	setValue(newValue: string, options?: string | EditOptions): void {

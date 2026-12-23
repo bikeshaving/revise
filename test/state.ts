@@ -1445,4 +1445,72 @@ collabTest("since() throws for a version which lacks trimmed edits", () => {
 	Assert.is(a.since(b.version).length, 1);
 });
 
+collabTest(
+	"a peer which leaves is gone, even if its caret was still waiting",
+	() => {
+		const messages: StateMessage[] = [];
+		let shared: StatePresence;
+		const b = new EditableState({
+			id: "b",
+			value: "hi",
+			author: "Bea",
+			send: (message) => messages.push(message),
+			share: (presence) => (shared = presence),
+		});
+		const caret = (start: number): SelectionRange =>
+			({start, end: start, direction: "none"});
+		b.select(caret(1));
+		const first = shared!;
+		b.setValue("hi there");
+		b.select(caret(3));
+		const second = shared!;
+
+		// The server and another client know the first, the second, or both.
+		for (const known of [[first], [second], [first, second]]) {
+			const server = new EditableState({id: "server", value: "hi"});
+			const client = new EditableState({id: "client", value: "hi"});
+			for (const presence of known) {
+				server.receivePresence(presence);
+				client.receivePresence(presence);
+			}
+
+			const left = server.removePeer("b")!;
+			Assert.is(left.selection, null);
+			Assert.is(left.author, "Bea");
+			Assert.is(client.receivePresence(left), known[0] === first);
+			Assert.is(client.receivePresence(left), false);
+			Assert.is(server.removePeer("b"), undefined);
+			for (const state of [server, client]) {
+				Assert.equal(state.peers, []);
+				state.receive(messages[0]);
+				Assert.equal(state.peers, []);
+			}
+
+			// It comes back.
+			b.select(caret(known.length + 4));
+			Assert.ok(client.receivePresence(shared!));
+			Assert.is(client.peers[0].selection.start, known.length + 4);
+			b.select(caret(0));
+		}
+	},
+);
+
+collabTest("removing a peer leaves its edits expected", () => {
+	const {states: [a, b, c], sync} = network("one", ["a", "b", "c"]);
+	b.setValue("one b", {history: false});
+	sync();
+	const seen = b.version;
+	b.select({start: 1, end: 1, direction: "none"});
+	a.receivePresence(b.presence()!);
+	Assert.is(a.removePeer("nobody"), undefined);
+	Assert.is(a.removePeer("a"), undefined);
+	Assert.ok(a.removePeer("b"));
+	a.applyEdit(new Edit([5, "", " a", 5]), {history: false});
+	b.setValue("b was away", {history: false});
+	sync();
+	Assert.is(a.value, b.value);
+	Assert.is(a.value, c.value);
+	Assert.is(a.trim({b: seen, c: c.version}) <= 1, true);
+});
+
 collabTest.run();
