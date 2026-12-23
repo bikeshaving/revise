@@ -1,10 +1,10 @@
 import type {SelectionRange} from "./contentarea.js";
 import {Edit} from "./edit.js";
-import {EditHistory, revertible} from "./internal/history.js";
-import type {HistoryGroup} from "./internal/history.js";
+import {EditHistory, HistoryGroup} from "./internal/history.js";
 import {Keyer} from "./internal/keyer.js";
 import {
 	addEdit,
+	countEdits,
 	createLog,
 	forgetCopy,
 	joinLog,
@@ -372,13 +372,12 @@ export class EditableState {
 			// Steps saved with their change are exact as they were: nothing has
 			// happened since, and none of the count of outside changes, 0, either.
 			for (const step of saved.history) {
-				const group = {
-					ids: step.ids,
+				const group = new HistoryGroup(step.ids, {
 					edits: step.edits,
 					edit: step.edit ? new Edit(step.edit) : null,
 					mark: step.edit ? 0 : -1,
 					skipped: step.skipped,
-				};
+				});
 				if (step.stack === "current") {
 					this[_history].current = group;
 				} else if (step.stack === "undo") {
@@ -467,7 +466,7 @@ export class EditableState {
 
 	/** The number of edits in the log. */
 	get size(): number {
-		return this[_log].entries.length;
+		return countEdits(this[_log]);
 	}
 
 	/**
@@ -478,7 +477,8 @@ export class EditableState {
 	get reach(): EditId | undefined {
 		let reach: EditId | undefined;
 		for (const group of this[_history].groups()) {
-			for (const id of group.ids) {
+			for (const {clock, site} of group.runs) {
+				const id: EditId = [clock, site];
 				if (!reach || compareIds(id, reach) < 0) {
 					reach = id;
 				}
@@ -745,7 +745,7 @@ export class EditableState {
 			stack: SavedHistoryStep["stack"],
 		): SavedHistoryStep => ({
 			stack,
-			ids: group.ids.slice(),
+			ids: group.ids,
 			edits: group.edits,
 			skipped: group.skipped,
 			...(group.mark === this[_foreign] && group.edit !== null
@@ -906,7 +906,7 @@ export class EditableState {
 	): {message: StateMessage; edit: Edit; mark: number} | null {
 		const result = revertEdits(
 			this[_log],
-			revertible(group),
+			group.revertible(),
 			this[_hint](group),
 		);
 		if (!result) {
@@ -949,7 +949,7 @@ export class EditableState {
 				const hint = this[_hint](group);
 				return hint
 					? hint.parts.length > 1
-					: !!reverting(this[_log], revertible(group));
+					: !!reverting(this[_log], group.revertible());
 			});
 			cache.results.set(kind, result);
 		}

@@ -37,9 +37,13 @@ function isComplex(edit: Edit): boolean {
  * One step of the history: the edits made for it, then the edits which
  * undid and redid it, in turn.
  */
-export interface HistoryGroup {
-	/** Every edit made for the step, in order, as ids in the log. */
-	ids: EditId[];
+export class HistoryGroup {
+	/**
+	 * The ids, as runs of `count` from one copy whose clocks go up by one, as
+	 * those of typing do. An id for each keystroke would take far more memory
+	 * than the packed log does.
+	 */
+	runs: Array<{clock: number; site: string; count: number}>;
 
 	/** How many of the ids are the step's own edits, before any undo. */
 	edits: number;
@@ -65,6 +69,46 @@ export interface HistoryGroup {
 	 * where it was, so the next step the other way moves it back unchanged.
 	 */
 	skipped: boolean;
+
+	constructor(
+		ids: EditId[],
+		{edits = ids.length, edit, mark, skipped = false}: {
+			edits?: number;
+			edit: Edit | null;
+			mark: number;
+			skipped?: boolean;
+		},
+	) {
+		this.runs = [];
+		this.edits = edits;
+		this.edit = edit;
+		this.mark = mark;
+		this.skipped = skipped;
+		for (const id of ids) {
+			this.add(id);
+		}
+	}
+
+	/** Every edit made for the step, in order, as ids in the log. */
+	get ids(): EditId[] {
+		return this.runs.flatMap(({clock, site, count}) =>
+			Array.from({length: count}, (_, i): EditId => [clock + i, site]));
+	}
+
+	add([clock, site]: EditId): void {
+		const last = this.runs[this.runs.length - 1];
+		if (last && last.site === site && last.clock + last.count === clock) {
+			last.count++;
+		} else {
+			this.runs.push({clock, site, count: 1});
+		}
+	}
+
+	/** The edits to revert to take the step back or forward again. */
+	revertible(): EditId[] {
+		const {ids} = this;
+		return ids.length === this.edits ? ids : ids.slice(-1);
+	}
 }
 
 /**
@@ -136,7 +180,7 @@ export class EditHistory {
 			!isComplex(current.edit) &&
 			!isComplex(edit)
 		) {
-			current.ids.push(id);
+			current.add(id);
 			current.edits++;
 			current.edit = current.edit.compose(edit);
 			return;
@@ -152,7 +196,7 @@ export class EditHistory {
 			return;
 		}
 
-		this.current = {ids: [id], edits: 1, edit, mark, skipped: false};
+		this.current = new HistoryGroup([id], {edit, mark});
 	}
 
 	canUndo(): boolean {
@@ -218,13 +262,6 @@ export class EditHistory {
 	}
 }
 
-/** The edits to revert to take a group back or forward again. */
-export function revertible(group: HistoryGroup): EditId[] {
-	return group.ids.length === group.edits
-		? group.ids
-		: [group.ids[group.ids.length - 1]];
-}
-
 function step(
 	from: HistoryGroup[],
 	to: HistoryGroup[],
@@ -240,7 +277,7 @@ function step(
 
 		const result = revert(group);
 		if (result) {
-			group.ids.push(result.id);
+			group.add(result.id);
 			group.edit = compact(result.edit);
 			group.mark = result.mark;
 			return result.edit;

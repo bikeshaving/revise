@@ -4,6 +4,7 @@ import * as Assert from "uvu/assert";
 import {Edit} from "../src/edit";
 import {
 	addEdit,
+	countEdits,
 	createLog,
 	forgetCopy,
 	hasEdit,
@@ -41,7 +42,7 @@ class Copy {
 	}
 
 	get size(): number {
-		return this.log.entries.length;
+		return countEdits(this.log);
 	}
 
 	get version(): StateVersion {
@@ -1341,6 +1342,132 @@ test("a message which needs trimmed edits throws, and changes nothing", () => {
 		TrimmedError);
 	joined.receive(fresh);
 	Assert.is(joined.value, "aab12");
+});
+
+test("a long log is packed, and unpacked for what reaches back into it", () => {
+	const base = "0123456789";
+	const a = new Copy("a", base);
+	const b = new Copy("b", base);
+	const away = new Copy("c", base);
+	const messages: StateMessage[] = [];
+	const type = (copy: Copy, other: Copy, count: number): void => {
+		for (let i = 0; i < count; i++) {
+			const {length} = copy.value;
+			const message = copy.edit(new Edit([length, "", String(i % 10), length]));
+			messages.push(message);
+			other.receive(message);
+		}
+	};
+
+	type(a, b, 5000);
+	Assert.ok(a.log.packed.length > 1);
+	Assert.ok(a.log.entries.length < 3000);
+	Assert.is(a.size, 5000);
+
+	// A revert of something recent rebuilds the end of the log alone.
+	const {length: packed} = a.log.packed;
+	const recent = a.revert([messages[messages.length - 200].id])!.message;
+	messages.push(recent);
+	b.receive(recent);
+	Assert.is(a.log.packed.length, packed);
+
+	// These were made without seeing any of it.
+	const late = [
+		away.edit(new Edit([5, "", "late", 10])),
+		away.edit(new Edit([12, "56", "", 14])),
+	];
+	for (const message of late) {
+		a.receive(message);
+		b.receive(message);
+	}
+
+	// Until it is known to have seen the rest, all of it might be needed.
+	for (const message of messages) {
+		away.receive(message);
+	}
+	const back = away.edit(new Edit([0, "", "back", away.value.length]));
+	a.receive(back);
+	b.receive(back);
+	Assert.is(away.value, a.value);
+
+	const first = a.revert([messages[0].id, messages[2500].id])!.message;
+	b.receive(first);
+	away.receive(first);
+	for (let i = 0; i < 5; i++) {
+		const start = messages.length;
+		type(a, b, 1000);
+		for (const message of messages.slice(start)) {
+			away.receive(message);
+		}
+
+		const message = away.edit(new Edit([0, "", "c", away.value.length]));
+		messages.push(message);
+		a.receive(message);
+		b.receive(message);
+	}
+
+	Assert.ok(a.log.packed.length > 0);
+	Assert.ok(a.log.entries.length < 3000);
+
+	// A copy which had it all in another order never had to reach back.
+	const fresh = new Copy("d", base);
+	for (const message of [...late, ...messages.slice(0, 5001), back, first]) {
+		fresh.receive(message);
+	}
+	for (const message of messages.slice(5001)) {
+		fresh.receive(message);
+	}
+
+	Assert.is(b.value, a.value);
+	Assert.is(fresh.value, a.value);
+	const joined = Copy.from("e", a.snapshot());
+	Assert.is(joined.value, a.value);
+	Assert.is(joined.snapshot().base, base);
+	Assert.is(
+		a.trim({b: b.version, c: a.version, d: a.version, e: a.version}) > 1000,
+		true,
+	);
+	Assert.is(Copy.from("f", a.snapshot()).value, a.value);
+});
+
+test("an edit from before a packed block goes in place after a rebuild", () => {
+	const a = new Copy("a", "0123456789");
+	const b = new Copy("b", "0123456789");
+	const c = new Copy("c", "0123456789");
+	const d = new Copy("d", "0123456789");
+	const messages: StateMessage[] = [];
+	while (!a.log.packed.length) {
+		messages.push(a.edit(new Edit([0, "", "x", a.value.length])));
+	}
+
+	// Two copies which had seen exactly what is packed make everything since
+	// live, each other's edits included.
+	const {count} = a.log.packed[0];
+	const edges: StateMessage[] = [];
+	for (const copy of [b, d]) {
+		for (const message of messages.slice(0, count)) {
+			copy.receive(message);
+		}
+
+		edges.push(copy.edit(new Edit([count + 5, "", "edge", copy.value.length])));
+	}
+
+	for (const edge of edges) {
+		a.receive(edge);
+	}
+
+	Assert.is(a.log.packed.length, 1);
+	Assert.ok(a.log.entries.every((entry) => entry.live));
+
+	const late = c.edit(new Edit([5, "", "late", 10]));
+	a.receive(late);
+	const fresh = new Copy("e", "0123456789");
+	for (const message of [late, ...edges, ...messages]) {
+		fresh.receive(message);
+	}
+
+	Assert.is(a.value, fresh.value);
+	Assert.ok(a.value.includes("late"));
 });
 
 test.run();

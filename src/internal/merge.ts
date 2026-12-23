@@ -1,4 +1,5 @@
 import {Edit} from "../edit.js";
+import {decodeMessages, encodeMessages} from "./codec.js";
 import {checkClock, compareIds, TrimmedError} from "./message.js";
 import type {
 	EditId,
@@ -690,6 +691,45 @@ function changeOf(segments: Segment[], added: Entry): Edit {
 }
 
 /**
+ * How many edits the log keeps as they are at least, and about how many go in
+ * each packed block.
+ */
+const BLOCK = 1024;
+
+/**
+ * A run of edits from the start of the log, as bytes. Typing takes about two
+ * bytes an edit this way, and a few hundred as entries.
+ *
+ * A block ends at a checkpoint, as trim() does: every edit after it has seen
+ * every edit in it. No edit in it is live, and none is reverted by an edit
+ * after it, so until something reaches back for it, nothing needs it. Then the
+ * latest blocks are unpacked, as many as it takes.
+ */
+export interface Block {
+	/** How many edits it holds. */
+	count: number;
+
+	/** The edits, as a stream of messages in the order of their ids. */
+	messages: Uint8Array;
+
+	/**
+	 * Which of the edits, in the order they were integrated, made what change
+	 * to this copy's document. Null if they came in the order of their ids.
+	 */
+	order: Uint32Array | null;
+
+	/**
+	 * What the edits changed in this copy's document, in the order they were
+	 * integrated, as a stream of messages. Null if that is what they say.
+	 */
+	applied: Uint8Array | null;
+
+	/** The log's `floor` and `floorHeads` from before the block. */
+	floor: Map<string, number>;
+	floorHeads: EditId[];
+}
+
+/**
  * A copy's log of edits, and the union string for the end of it, as plain
  * data. An EditableState holds one, and the functions here work on it.
  *
@@ -721,13 +761,19 @@ export interface Log {
 	length: number;
 	clock: number;
 
-	/** The edits in the order of their ids. */
+	/** The start of the log, packed: the edits before every one in `entries`. */
+	packed: Block[];
+
+	/** How many entries there can be before some are packed. */
+	packAt: number;
+
+	/** The edits which are not packed, in the order of their ids. */
 	entries: Entry[];
 
-	/** The edits in the order they were integrated. */
+	/** The same edits in the order they were integrated. */
 	order: Entry[];
 
-	/** The edits from each copy, in the order of their ids. */
+	/** The same edits from each copy, in the order of their ids. */
 	sites: Map<string, Entry[]>;
 	heads: Map<string, EditId>;
 	waiting: StateMessage[];
@@ -741,6 +787,15 @@ export interface Log {
 
 	/** The trimmed edits which no other trimmed edit had seen. */
 	trimmedHeads: EditId[];
+
+	/**
+	 * For each copy, the highest clock of its edits which come before
+	 * `entries`, whether trimmed or packed. Every entry has seen them all.
+	 */
+	floor: Map<string, number>;
+
+	/** The edits before `entries` which no other edit before them had seen. */
+	floorHeads: EditId[];
 
 	/** The union string for the end of the log. */
 	segments: Segment[];
@@ -763,6 +818,8 @@ export function createLog(id: string, value = ""): Log {
 		value,
 		length: value.length,
 		clock: 0,
+		packed: [],
+		packAt: 2 * BLOCK,
 		entries: [],
 		order: [],
 		sites: new Map(),
@@ -772,6 +829,8 @@ export function createLog(id: string, value = ""): Log {
 		latest: new Map(),
 		trimmed: new Map(),
 		trimmedHeads: [],
+		floor: new Map(),
+		floorHeads: [],
 		segments: plain(value),
 		live: [],
 		folded: new Map(),
@@ -786,12 +845,14 @@ export function joinLog(id: string, snapshot: StateSnapshot): Log {
 	for (const other in snapshot.trimmed) {
 		const clock = snapshot.trimmed[other];
 		log.trimmed.set(other, clock);
+		log.floor.set(other, clock);
 		log.version.set(other, clock);
 		log.clock = Math.max(log.clock, clock);
 	}
 
 	// An edit made on the base has seen its heads, and everything they had.
 	log.trimmedHeads = snapshot.heads.slice();
+	log.floorHeads = snapshot.heads.slice();
 	for (const head of snapshot.heads) {
 		log.heads.set(keyOf(head), head);
 	}
@@ -865,6 +926,7 @@ export function receiveMessage(
 				log.waiting.splice(i--, 1);
 			} else if (next.parents.every((parent) => hasEdit(log, parent))) {
 				log.waiting.splice(i--, 1);
+				unpackFor(log, next.parents, next.revert);
 				if (isTrimmed(log, next)) {
 					throw new TrimmedError(next.id);
 				}
@@ -882,24 +944,40 @@ export function receiveMessage(
 
 /**
  * Whether the log has lost what it takes to integrate a message: an edit which
- * the author had not seen, or one which the message reverts.
- *
- * Every edit in the log had seen every one trimmed from it, because a trim
- * only goes up to a checkpoint. So had a message with a parent in the log. One
- * without had only if it follows every one of the last which were trimmed.
+ * the author had not seen, or one which the message reverts. Packed edits which
+ * it takes must have been unpacked.
  */
 function isTrimmed(log: Log, {parents, revert}: StateMessage): boolean {
 	return (
-		(!parents.some((parent) => entryOf(log, parent)) &&
-			!log.trimmedHeads.every(([clock, site]) =>
-				parents.some((parent) => parent[0] === clock && parent[1] === site))) ||
+		!hasSeenFloor(log, parents) ||
 		(revert ?? []).some((id) => hasEdit(log, id) && !entryOf(log, id))
+	);
+}
+
+/**
+ * Whether an edit with the given parents has seen everything before `entries`.
+ *
+ * Every entry has, because trimming and packing only go up to a checkpoint, so
+ * an edit with an entry for a parent has too. One without has only if it
+ * follows every one of the last edits before them.
+ */
+function hasSeenFloor(log: Log, parents: EditId[]): boolean {
+	return (
+		parents.some((parent) => entryOf(log, parent)) ||
+		log.floorHeads.every(([clock, site]) =>
+			parents.some((parent) => parent[0] === clock && parent[1] === site))
 	);
 }
 
 /** Whether the edit with the given id is in the log, or was trimmed from it. */
 export function hasEdit(log: Log, id: EditId): boolean {
-	return !!entryOf(log, id) || id[0] <= (log.trimmed.get(id[1]) ?? 0);
+	return !!entryOf(log, id) || id[0] <= (log.floor.get(id[1]) ?? 0);
+}
+
+/** The number of edits in the log. */
+export function countEdits(log: Log): number {
+	return log.packed.reduce((sum, block) => sum + block.count, 0) +
+		log.entries.length;
 }
 
 /**
@@ -911,11 +989,15 @@ export function snapshotLog(log: Log): StateSnapshot {
 	// The document before the log, from the changes the edits in it made
 	// here, in the order they were integrated.
 	let base = readValue(log);
-	const order = log.order;
-	if (order.length) {
+	const packed = log.packed.map(readBlock);
+	const applied = [
+		...packed.flatMap((block) => block.applied),
+		...log.order.map((entry) => entry.applied),
+	];
+	if (applied.length) {
 		// In pairs, then pairs of those: one after another would go over all of
 		// the changes so far for each edit.
-		let changes = order.map((entry) => new Edit(entry.applied));
+		let changes = applied.map((parts) => new Edit(parts));
 		while (changes.length > 1) {
 			const composed: Edit[] = [];
 			for (let i = 0; i < changes.length; i += 2) {
@@ -932,33 +1014,183 @@ export function snapshotLog(log: Log): StateSnapshot {
 		base = unapply(changes[0], base);
 	}
 
-	// The previous edit from each copy, for entries which leave it implied.
-	const previous = new Map<string, EditId>();
-	for (const [site, clock] of log.trimmed) {
-		previous.set(site, [clock, site]);
-	}
-
 	return {
 		base,
 		trimmed: Object.fromEntries(log.trimmed),
 		heads: log.trimmedHeads.slice(),
 		messages: [
-			// The log holds each copy's edits in order, so the previous edit
-			// from a copy is the last one passed.
-			...log.entries.map((entry) => {
-				const parents = entry.parents ?? [previous.get(entry.id[1])!];
-				previous.set(entry.id[1], entry.id);
-				return {
-					id: entry.id,
-					parents,
-					...(entry.edit
-						? {edit: entry.edit.slice()}
-						: {revert: entry.reverts!.map((target) => target.id)}),
-				};
-			}),
+			...packed.flatMap((block) => block.messages),
+			...messagesOf(log.entries, log.floor),
 			...log.waiting,
 		],
 	};
+}
+
+/**
+ * The messages which carried the given entries, a run of the log. `floor` is
+ * the highest clock of each copy's edits before them.
+ */
+function messagesOf(
+	entries: Entry[],
+	floor: Map<string, number>,
+): StateMessage[] {
+	// The previous edit from each copy, for entries which leave it implied. The
+	// log holds each copy's edits in order, so it is the last one passed.
+	const previous = new Map<string, EditId>();
+	for (const [site, clock] of floor) {
+		previous.set(site, [clock, site]);
+	}
+
+	return entries.map((entry) => {
+		const parents = entry.parents ?? [previous.get(entry.id[1])!];
+		previous.set(entry.id[1], entry.id);
+		return {
+			id: entry.id,
+			parents,
+			...(entry.edit
+				? {edit: entry.edit.slice()}
+				: {revert: entry.reverts!.map((target) => target.id)}),
+		};
+	});
+}
+
+/**
+ * Packs the start of the log, once there is enough of it which nothing needs.
+ */
+function pack(log: Log): void {
+	if (log.entries.length < log.packAt) {
+		return;
+	}
+
+	let k = log.entries.length - BLOCK;
+	const live = log.entries.findIndex((entry) => entry.live);
+	if (live !== -1) {
+		k = Math.min(k, live);
+	}
+
+	k = closedBefore(log, k);
+	const entries = log.entries.slice(0, k);
+	const order = log.order.slice(0, k);
+	let block: Block | undefined;
+	// Few edits are not worth a block. There will be more by the next time.
+	if (k >= BLOCK / 2) {
+		const positions = new Map(entries.map((entry, i) => [entry, i]));
+		const isInOrder = order.every((entry, i) => entry === entries[i]);
+		try {
+			block = {
+				count: k,
+				messages: encodeMessages(messagesOf(entries, log.floor)),
+				order: isInOrder
+					? null
+					: Uint32Array.from(order, (entry) => positions.get(entry)!),
+				applied: order.every((entry) =>
+					entry.edit !== null && isSame(entry.edit, entry.applied))
+					? null
+					: encodeMessages(
+						order.map((entry, i) => ({
+							id: [i + 1, ""],
+							parents: i ? [[i, ""]] : [],
+							edit: entry.applied,
+						})),
+					),
+				floor: log.floor,
+				floorHeads: log.floorHeads,
+			};
+		} catch (_err) {
+			// The format is stricter than the log about what an edit can be. One it
+			// cannot write stays as it is.
+		}
+	}
+
+	if (block) {
+		detach(log, k);
+		log.packed.push(block);
+	}
+
+	log.packAt = log.entries.length + BLOCK;
+}
+
+function isSame(a: Array<string | number>, b: Array<string | number>): boolean {
+	return a === b ||
+		(a.length === b.length && a.every((part, i) => part === b[i]));
+}
+
+/** What is in a block: its messages, and their changes as they came. */
+function readBlock(block: Block): {
+	messages: StateMessage[];
+	applied: Array<Array<string | number>>;
+} {
+	const messages = decodeMessages(block.messages);
+	return {
+		messages,
+		applied: block.applied
+			? decodeMessages(block.applied).map((message) => message.edit!)
+			: Array.from(messages, (_, i) =>
+				messages[block.order ? block.order[i] : i].edit!),
+	};
+}
+
+/** Puts the edits of the last block back at the start of `entries`. */
+function unpack(log: Log): void {
+	const block = log.packed.pop()!;
+	const {messages, applied} = readBlock(block);
+	const {entries: after, sites: sitesAfter} = log;
+	log.floor = block.floor;
+	log.floorHeads = block.floorHeads;
+	log.entries = [];
+	log.sites = new Map();
+	for (const message of messages) {
+		const entry = createEntry(log, message);
+		entry.live = false;
+		log.entries.push(entry);
+		const own = log.sites.get(entry.id[1]);
+		if (own) {
+			own.push(entry);
+		} else {
+			log.sites.set(entry.id[1], [entry]);
+		}
+
+		if (message.revert) {
+			link(log, entry, message.revert);
+		}
+	}
+
+	const order = applied.map((parts, i) => {
+		const entry = log.entries[block.order ? block.order[i] : i];
+		entry.applied = parts;
+		return entry;
+	});
+	log.order = order.concat(log.order);
+	log.entries = log.entries.concat(after);
+
+	// None of them is live. The log may have been rebuilt without them since.
+	for (const [site, own] of log.sites) {
+		const [clock] = own[own.length - 1].id;
+		log.folded.set(site, Math.max(log.folded.get(site) ?? 0, clock));
+	}
+
+	for (const [site, own] of sitesAfter) {
+		log.sites.set(site, (log.sites.get(site) ?? []).concat(own));
+	}
+
+	log.packAt = log.entries.length + BLOCK;
+}
+
+/**
+ * Unpacks what it takes to place an edit with the given parents, and to revert
+ * the edits with the given ids.
+ */
+function unpackFor(log: Log, parents: EditId[], reverts: EditId[] = []): void {
+	while (
+		log.packed.length &&
+		(!hasSeenFloor(log, parents) || reverts.some(
+			([clock, site]) =>
+				clock <= (log.floor.get(site) ?? 0) &&
+				clock > (log.trimmed.get(site) ?? 0),
+		))
+	) {
+		unpack(log);
+	}
 }
 
 /**
@@ -1002,8 +1234,27 @@ export function trimLog(
 		}
 	}
 
+	// Packed edits go a block at a time, once all of a block can.
+	let count = 0;
+	while (log.packed.length) {
+		const next = log.packed[1] as Block | undefined;
+		const floor = next ? next.floor : log.floor;
+		if (
+			(keep && keep[0] <= Math.max(...floor.values())) ||
+			Array.from(known.values()).some((covered) =>
+				Array.from(floor).some(([site, clock]) =>
+					(covered.get(site) ?? 0) < clock))
+		) {
+			break;
+		}
+
+		count += log.packed.shift()!.count;
+		log.trimmed = new Map(floor);
+		log.trimmedHeads = next ? next.floorHeads : log.floorHeads;
+	}
+
 	let k = 0;
-	while (k < log.entries.length) {
+	while (!log.packed.length && k < log.entries.length) {
 		if (keep && compareIds(log.entries[k].id, keep) >= 0) {
 			break;
 		}
@@ -1029,8 +1280,28 @@ export function trimLog(
 		k++;
 	}
 
-	// An edit goes only with its reverts, which come after it: a revert
-	// whose edit is gone could not be replayed.
+	k = closedBefore(log, k);
+	if (k) {
+		detach(log, k);
+		log.trimmed = new Map(log.floor);
+		log.trimmedHeads = log.floorHeads;
+	}
+
+	if (k + count) {
+		for (const peer of log.peers.values()) {
+			peer.unseen = countUnseen(log, peer.seen);
+		}
+	}
+
+	return k + count;
+}
+
+/**
+ * The latest position at or before `k` which the log can be cut at: a
+ * checkpoint, with no edit before it which one after it reverts, since a
+ * revert could not be replayed without its edit.
+ */
+function closedBefore(log: Log, k: number): number {
 	for (let cut = -1; cut !== k;) {
 		cut = k = checkpointBefore(log, k);
 		for (let i = 0; i < k; i++) {
@@ -1041,35 +1312,29 @@ export function trimLog(
 		}
 	}
 
-	if (k === 0) {
-		return 0;
-	}
+	return k;
+}
 
-	// Every edit still to come has seen the discarded edits, so none of
-	// them needs to stay live.
+/**
+ * Takes the first `k` edits off the start of `entries`, which every edit still
+ * to come must have seen, or be sure to have unpacked first.
+ */
+function detach(log: Log, k: number): void {
+	// None of them needs to stay live.
 	const folding = new Set<Entry>();
-	const discarded = new Set<Entry>();
-	const heads = new Map(log.trimmedHeads.map((head) => [keyOf(head), head]));
+	const heads = new Map(log.floorHeads.map((head) => [keyOf(head), head]));
+	const floor = new Map(log.floor);
+	const counts = new Map<string, number>();
 	for (const entry of log.entries.splice(0, k)) {
-		discarded.add(entry);
 		const [clock, site] = entry.id;
 		for (const parent of entry.parents ??
-			[[log.trimmed.get(site)!, site] as EditId]) {
+			[[floor.get(site)!, site] as EditId]) {
 			heads.delete(keyOf(parent));
 		}
 
 		heads.set(keyOf(entry.id), entry.id);
-		if ((log.trimmed.get(site) ?? 0) < clock) {
-			log.trimmed.set(site, clock);
-		}
-
-		// The log holds a copy's edits in order, so this is its first.
-		const entries = log.sites.get(site)!;
-		entries.shift();
-		if (!entries.length) {
-			log.sites.delete(site);
-		}
-
+		floor.set(site, clock);
+		counts.set(site, (counts.get(site) ?? 0) + 1);
 		log.hold?.entries.delete(entry);
 		if (entry.live) {
 			entry.live = false;
@@ -1077,20 +1342,25 @@ export function trimLog(
 		}
 	}
 
-	log.trimmedHeads = Array.from(heads.values());
+	// The log holds a copy's edits in order, so these are its first.
+	for (const [site, count] of counts) {
+		const entries = log.sites.get(site)!.slice(count);
+		if (entries.length) {
+			log.sites.set(site, entries);
+		} else {
+			log.sites.delete(site);
+		}
+	}
+
+	log.floor = floor;
+	log.floorHeads = Array.from(heads.values());
 
 	// A checkpoint splits the edits by when they arrived as well.
-	log.order = log.order.filter((entry) => !discarded.has(entry));
+	log.order = log.order.slice(k);
 	if (folding.size) {
 		log.live = log.live.filter((entry) => entry.live);
 		log.segments = fold(log.segments, folding);
 	}
-
-	for (const peer of log.peers.values()) {
-		peer.unseen = countUnseen(log, peer.seen);
-	}
-
-	return k;
 }
 
 /**
@@ -1109,7 +1379,8 @@ export function placeSelection(log: Log, {
 		return null;
 	}
 
-	const seen = new Map(log.trimmed);
+	unpackFor(log, parents);
+	const seen = new Map(log.floor);
 	for (const parent of parents) {
 		for (const [site, clock] of entryOf(log, parent) ?? []) {
 			seen.set(site, Math.max(seen.get(site) ?? 0, clock));
@@ -1202,6 +1473,7 @@ export function revertEdits(
 	ids: EditId[],
 	change?: Edit,
 ): {message: StateMessage; edit: Edit} | null {
+	unpackFor(log, Array.from(log.heads.values()), ids);
 	const known = change !== undefined && !log.live.length;
 	if (known) {
 		if (
@@ -1228,6 +1500,7 @@ export function revertEdits(
  * it, or null if there is nothing left of them to take back.
  */
 export function reverting(log: Log, ids: EditId[]): Edit | null {
+	unpackFor(log, Array.from(log.heads.values()), ids);
 	const targets: Entry[] = [];
 	for (const id of ids) {
 		const entry = entryOf(log, id);
@@ -1367,8 +1640,7 @@ function windowStart(log: Log, k: number): number {
 
 /**
  * What an edit with the given parents has seen: everything they had seen,
- * and everything trim() discarded, which every edit still to come has
- * seen.
+ * and everything before `entries`, which `unpackFor` makes sure of.
  */
 function seenOf(log: Log, id: EditId, parents: EditId[]): Map<string, number> {
 	// The usual case, typing: the edit's only parent is the last edit from
@@ -1377,7 +1649,7 @@ function seenOf(log: Log, id: EditId, parents: EditId[]): Map<string, number> {
 		const parent = entryOf(log, parents[0]);
 		if (parent) {
 			let covered = true;
-			for (const [site, clock] of log.trimmed) {
+			for (const [site, clock] of log.floor) {
 				if ((parent.get(site) ?? 0) < clock) {
 					covered = false;
 					break;
@@ -1390,7 +1662,7 @@ function seenOf(log: Log, id: EditId, parents: EditId[]): Map<string, number> {
 		}
 	}
 
-	const seen = new Map(log.trimmed);
+	const seen = new Map(log.floor);
 	for (const parent of parents) {
 		const entry = entryOf(log, parent);
 		if (!entry) {
@@ -1408,6 +1680,20 @@ function seenOf(log: Log, id: EditId, parents: EditId[]): Map<string, number> {
 	return seen;
 }
 
+/** An entry for a message which follows those in the log from its copy. */
+function createEntry(log: Log, {id, parents, edit}: StateMessage): Entry {
+	const own = log.sites.get(id[1]);
+	const last = own ? own[own.length - 1].id[0] : log.floor.get(id[1]);
+	const implied =
+		parents.length === 1 && parents[0][0] === last && parents[0][1] === id[1];
+	return new Entry(
+		id,
+		implied ? null : parents,
+		edit ? new Edit(edit).parts : null,
+		seenOf(log, id, parents),
+	);
+}
+
 function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 	const {id, parents} = message;
 	if (message.revert && !known) {
@@ -1417,22 +1703,7 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 		);
 	}
 
-	const own = log.sites.get(id[1]);
-	const last = own ? own[own.length - 1].id : undefined;
-	const trimmed = log.trimmed.get(id[1]);
-	const previous =
-		last ?? (trimmed === undefined ? undefined : [trimmed, id[1]]);
-	const implied =
-		parents.length === 1 &&
-		previous !== undefined &&
-		parents[0][0] === previous[0] &&
-		parents[0][1] === previous[1];
-	const entry = new Entry(
-		id,
-		implied ? null : parents,
-		message.edit ? new Edit(message.edit).parts : null,
-		seenOf(log, id, parents),
-	);
+	const entry = createEntry(log, message);
 
 	// An edit whose parents are exactly this copy's heads has seen
 	// everything here, and its id is greater than all of them.
@@ -1544,6 +1815,7 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 	}
 
 	settle(log);
+	pack(log);
 	return change;
 }
 
@@ -1552,6 +1824,15 @@ function countUnseen(log: Log, seen: Seen): number {
 	let count = 0;
 	for (const [site, entries] of log.sites) {
 		count += entries.length - indexAfter(entries, seen.get(site) ?? 0);
+	}
+
+	// Of a packed block, only whether it has seen all of it.
+	for (let i = 0; i < log.packed.length; i++) {
+		const floor = log.packed[i + 1]?.floor ?? log.floor;
+		if (Array.from(floor).some(([site, clock]) =>
+			(seen.get(site) ?? 0) < clock)) {
+			count += log.packed[i].count;
+		}
 	}
 
 	return count;
