@@ -16,7 +16,7 @@
 import type {EditId, StateSnapshot, StateVersion} from "@b9g/revise/state.js";
 
 /** Bumped whenever the messages below change incompatibly. */
-export const PROTOCOL = 4;
+export const PROTOCOL = 5;
 
 /**
  * The first message on every connection is a hello. A new client sends no

@@ -121,7 +121,29 @@ export interface Segment {
 	 * it was.
 	 */
 	dead: boolean;
+
+	/**
+	 * What its insertion was typed between: the end of the run on its left and
+	 * the start of the run on its right, among the characters its author knew
+	 * of. Null once the insertion is no longer live.
+	 */
+	left: Edge | null;
+	right: Edge | null;
+
+	/** The run's own edges, once something has been typed at them. */
+	start: Edge | null;
+	end: Edge | null;
 }
+
+/**
+ * One side of a run, as something to be the same as. It stays with the
+ * character it is an edge of when the run is split.
+ */
+export type Edge = object;
+
+/** The edges of the document. */
+const START: Edge = {};
+const END: Edge = {};
 
 /** What this copy knows about another site, from the edits it has sent. */
 export interface Peer {
@@ -273,13 +295,132 @@ function unapply(edit: Edit, text: string): string {
 /** Splits the segment at `index` in two, `offset` characters in. */
 function split(segments: Segment[], index: number, offset: number): void {
 	const segment = segments[index];
+	const {end} = segment;
+	segment.end = null;
 	segments.splice(index + 1, 0, {
 		text: segment.text.slice(offset),
 		ins: segment.ins,
 		dels: segment.dels,
 		dead: false,
+		left: segment.ins && endOf(segment),
+		right: segment.right,
+		start: null,
+		end,
 	});
 	segment.text = segment.text.slice(0, offset);
+}
+
+function startOf(segment: Segment | undefined): Edge {
+	return segment ? (segment.start ??= {}) : END;
+}
+
+function endOf(segment: Segment | undefined): Edge {
+	return segment ? (segment.end ??= {}) : START;
+}
+
+/** A union string of plain text. */
+function plain(text: string): Segment[] {
+	return text
+		? [
+			{
+				text,
+				ins: null,
+				dels: null,
+				dead: false,
+				left: null,
+				right: null,
+				start: null,
+				end: null,
+			},
+		]
+		: [];
+}
+
+/**
+ * Where an insertion goes which its author typed just before `index`: the
+ * index to put it at, and the edge on its right.
+ *
+ * Between the characters on either side which its author knew of, there may
+ * be insertions its author had not seen. If those were typed between the same
+ * two characters, the later id goes first. If not, they say where they belong:
+ * one typed against a character in the gap stays with that character, so that
+ * what one person types stays together, whether they typed it forward or put
+ * each part in front of the last. This is the order of YATA and Fugue, which
+ * comes out the same whatever order the insertions are taken in.
+ */
+function place(
+	segments: Segment[],
+	index: number,
+	entry: Entry,
+): [index: number, right: Edge] {
+	const left = endOf(segments[index - 1]);
+	const isUnseen = (segment: Segment): boolean =>
+		!segment.dead && segment.ins !== null && !hasSeen(entry, segment.ins);
+	let end = index;
+	if (
+		index < segments.length &&
+		isUnseen(segments[index]) &&
+		segments[index].left !== left
+	) {
+		// Typed against something further left, as is all that follows from it.
+		// Only the edge on the right remains to be found. The next edit of a
+		// run of typing has the same one as the last.
+		const {ins, right} = segments[index - 1] ?? {};
+		if (
+			ins &&
+			right &&
+			ins.base === entry.base &&
+			ins.id[1] === entry.id[1] &&
+			ins.id[0] === entry.id[0] - 1
+		) {
+			return [index, right];
+		}
+
+		while (end < segments.length && isUnseen(segments[end])) {
+			end++;
+		}
+
+		return [index, startOf(segments[end])];
+	}
+
+	const starts = new Set<Edge>();
+	while (end < segments.length && isUnseen(segments[end])) {
+		const {start} = segments[end++];
+		if (start !== null) {
+			starts.add(start);
+		}
+	}
+
+	const right = startOf(segments[end]);
+	const ends = new Set<Edge>();
+	let result = index;
+	let isTentative = false;
+	for (let i = index; i < end; i++) {
+		if (!isTentative) {
+			result = i;
+		}
+
+		const segment = segments[i];
+		if (segment.left === left) {
+			if (segment.right === right) {
+				if (compareIds(segment.ins!.id, entry.id) < 0) {
+					return [result, right];
+				}
+
+				isTentative = false;
+			} else {
+				isTentative = starts.has(segment.right!);
+			}
+		} else if (!ends.has(segment.left!)) {
+			return [result, right];
+		}
+
+		if (segment.end !== null) {
+			ends.add(segment.end);
+		}
+	}
+
+	return [isTentative ? result : end, right];
 }
 
 /**
@@ -288,13 +429,9 @@ function split(segments: Segment[], index: number, offset: number): void {
  * if that is given.
  *
  * The author could see the characters of the edits it had seen, less those
- * which such an edit had deleted. An insertion goes immediately after the
- * character on its left in the author's document, then after any insertions
- * there from edits with a later id. Replaying the log in order does the same:
- * each later edit, none of which had seen this one, would put its insertion
- * immediately after that character, in front of this one. Staying next to
- * the left neighbour keeps a run of typing together when someone else types
- * at the same place.
+ * which such an edit had deleted. An insertion goes after the character on
+ * its left in the author's document; see `place` for where, if others are
+ * there too.
  *
  * `all` says the edit had seen every edit in the log.
  */
@@ -304,7 +441,6 @@ function lift(
 	all: boolean,
 	length?: number,
 ): Edit | undefined {
-	const {id} = entry;
 	const want = length !== undefined;
 	const insertSeq: S.Subseq = [];
 	const deleteSeq: S.Subseq = [];
@@ -327,20 +463,15 @@ function lift(
 			if (offset > 0) {
 				split(segments, i++, offset);
 				offset = 0;
-			} else if (!all) {
-				for (; i < segments.length; i++) {
-					const segment = segments[i];
-					if (
-						segment.dead ||
-						segment.ins === null ||
-						compareIds(segment.ins.id, id) < 0
-					) {
-						break;
-					}
+			}
 
-					if (want && isVisible(segment)) {
-						pass(segment.text.length, false);
-					}
+			const left = endOf(segments[i - 1]);
+			const [index, right] = all
+				? [i, startOf(segments[i])]
+				: place(segments, i, entry);
+			for (; i < index; i++) {
+				if (want && isVisible(segments[i])) {
+					pass(segments[i].text.length, false);
 				}
 			}
 
@@ -349,6 +480,10 @@ function lift(
 				ins: entry,
 				dels: null,
 				dead: false,
+				left,
+				right,
+				start: null,
+				end: null,
 			});
 			if (want) {
 				S.pushSegment(insertSeq, op.value.length, true);
@@ -426,20 +561,32 @@ function lift(
  * edit still to be lifted has seen. The characters they inserted become
  * plain text, and the characters they deleted are dropped.
  *
- * A dropped run leaves a marker if a live insertion follows it. An insertion
- * from an edit with an earlier id, placed in front of the run, stops there
- * instead of passing the insertions behind it. Nothing can be placed
- * between a marker and plain text which follows it, so that marker goes too.
+ * A dropped run leaves a marker if there is a live insertion on either side
+ * of it. An insertion still to come at one side of the run has to stop
+ * there, instead of being ordered against the insertions on the other side.
  */
 function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 	const result: Segment[] = [];
 	let last: Segment | undefined;
+	// Drops a marker at the end which has no live insertion before it.
+	const dropMarker = (): void => {
+		if (last !== undefined && last.dead) {
+			const before = result[result.length - 2];
+			if (before === undefined || before.ins === null) {
+				result.pop();
+				last = before;
+			}
+		}
+	};
+
 	for (const segment of segments) {
 		// What is folded stays as it is now: an edit which has been reverted
 		// keeps its characters hidden, and its deletions undone.
 		if (segment.ins !== null && entries.has(segment.ins)) {
 			if (isActive(segment.ins)) {
 				segment.ins = null;
+				segment.left = null;
+				segment.right = null;
 			} else {
 				segment.dead = true;
 			}
@@ -459,6 +606,8 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 				segment.text = "";
 				segment.ins = null;
 				segment.dels = null;
+				segment.left = null;
+				segment.right = null;
 				result.push((last = segment));
 			}
 
@@ -466,11 +615,7 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 		}
 
 		if (segment.ins === null) {
-			if (last !== undefined && last.dead) {
-				result.pop();
-				last = result[result.length - 1];
-			}
-
+			dropMarker();
 			if (
 				segment.dels === null &&
 				last !== undefined &&
@@ -479,6 +624,7 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 				!last.dead
 			) {
 				last.text += segment.text;
+				last.end = segment.end;
 				continue;
 			}
 		}
@@ -486,10 +632,7 @@ function fold(segments: Segment[], entries: Set<Entry>): Segment[] {
 		result.push((last = segment));
 	}
 
-	if (last !== undefined && last.dead) {
-		result.pop();
-	}
-
+	dropMarker();
 	return result;
 }
 
@@ -596,7 +739,7 @@ export function createLog(id: string, value = ""): Log {
 		version: new Map(),
 		latest: new Map(),
 		trimmed: new Map(),
-		segments: value ? [{text: value, ins: null, dels: null, dead: false}] : [],
+		segments: plain(value),
 		live: [],
 		folded: new Map(),
 		peers: new Map(),
@@ -1185,9 +1328,9 @@ function integrate(
 		// Nothing is live, so the union string is the document, apart from
 		// where deleted text was: the change applies to it as it stands,
 		// and the revert is folded at once.
-		const plain = new Entry(id, parents, known.parts, entry.base);
-		lift(log.segments, plain, true);
-		log.segments = fold(log.segments, new Set([plain]));
+		const applied = new Entry(id, parents, known.parts, entry.base);
+		lift(log.segments, applied, true);
+		log.segments = fold(log.segments, new Set([applied]));
 		change = known;
 		entry.live = false;
 		if ((log.folded.get(id[1]) ?? 0) < id[0]) {
@@ -1489,9 +1632,7 @@ function rebuild(
 		}
 	}
 
-	let segments: Segment[] = text
-		? [{text, ins: null, dels: null, dead: false}]
-		: [];
+	let segments = plain(text);
 	for (let i = 0; i < size; i++) {
 		if (window[i].edit !== null) {
 			lift(segments, window[i], false);

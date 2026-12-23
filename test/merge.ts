@@ -1,7 +1,7 @@
 import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
-import {Edit, Subseq as S} from "../src/edit";
+import {Edit} from "../src/edit";
 import {
 	addEdit,
 	createLog,
@@ -17,7 +17,6 @@ import {
 } from "../src/internal/merge";
 import type {Log, StateSnapshot} from "../src/internal/merge";
 import type {EditId, StateMessage, StateVersion} from "../src/internal/message";
-import {consolidate, factor} from "../src/internal/parts";
 
 const test = suite("Merging");
 
@@ -96,14 +95,21 @@ const rnd = () =>
 	(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff;
 const ri = (n: number) => Math.floor(rnd() * n);
 
-// --- the reference replay ---
+// --- the reference ---
 //
 // The document for a set of edits, computed from scratch as a function of the
-// set and nothing else. It shares the rules of the log (where an insertion
-// goes among characters its author could not see) but none of its machinery:
-// there is no log order to maintain, no rewinding and no windowing. Each edit
-// is lifted onto the union string of exactly the edits its author had seen,
-// and then carried over the others one at a time.
+// set and nothing else. It shares the rules of the log but none of its
+// machinery: no log order to maintain, no rewinding, no folding, and a tree of
+// characters where the log scans a list.
+//
+// The tree is the one of FugueMax (Weidner and Kleppmann, "The Art of the
+// Fugue"). Every character ever inserted is a node, deleted ones included, and
+// the union string is the tree read from left to right. A character typed
+// between two others hangs from the one on its left, on its right side, or if
+// that one already had something there, from the one on its right, on its left
+// side. Characters which hang from the same side of the same node are ordered
+// by id, the latest first, but those on a right side go by what was on their
+// right first, the furthest first.
 //
 // A revert changes no characters. It makes the edits it reverts inactive,
 // unless it is itself reverted, and a character is visible if the edit which
@@ -117,50 +123,28 @@ interface Op {
 	revert?: string[];
 }
 
-interface Union {
-	text: string;
+interface Node {
+	char: string;
 
-	/** For each character, the edit which inserted it, or "" for the base. */
-	owner: string[];
+	/** The edit which inserted the character, or "" for the base. */
+	owner: string;
 
-	/** For each character, the edits which deleted it. */
-	dels: string[][];
-}
+	/** The edits which deleted it. */
+	dels: string[];
 
-interface Lifted {
-	ins: S.Subseq;
-	inserted: string;
-	del: S.Subseq;
-	deleted: string;
+	/** What was on its right when it was typed, or null for the end. */
+	right: Node | null;
+	lefts: Node[];
+	rights: Node[];
 }
 
 const refId = (id: EditId) => String(id[0]).padStart(6, "0") + "." + id[1];
-
-function pick(text: string, subseq: S.Subseq, included: boolean): string {
-	let result = "";
-	let i = 0;
-	for (const [length, isIncluded] of S.segments(subseq)) {
-		if (isIncluded === included) result += text.slice(i, i + length);
-		i += length;
-	}
-	return result;
-}
-
-function flags(subseq: S.Subseq): boolean[] {
-	const result: boolean[] = [];
-	for (const [length, included] of S.segments(subseq)) {
-		for (let i = 0; i < length; i++) result.push(included);
-	}
-	return result;
-}
 
 function createReference(
 	base: string,
 	ops: Map<string, Op>,
 ): {textOf(set: Set<string>): string; problems: string[]} {
-	const key = (set: Set<string>) => Array.from(set).sort().join(",");
-	const unions = new Map<string, Union>();
-	const forms = new Map<string, Lifted>();
+	const texts = new Map<string, string>();
 	const problems: string[] = [];
 
 	const isActiveIn = (id: string, set: Set<string>): boolean => {
@@ -173,121 +157,101 @@ function createReference(
 		return true;
 	};
 
-	/** Which characters of the union string of `set` its document hides. */
-	const hiddenOf = (union: Union, set: Set<string>): S.Subseq => {
-		const hidden: S.Subseq = [];
-		for (let i = 0; i < union.text.length; i++) {
-			const owner = union.owner[i];
-			const visible =
-				(owner === "" || isActiveIn(owner, set)) &&
-				!union.dels[i].some((d) => isActiveIn(d, set));
-			S.pushSegment(hidden, 1, !visible);
-		}
-		return hidden;
-	};
+	const isVisibleIn = (node: Node, set: Set<string>): boolean =>
+		(node.owner === "" || isActiveIn(node.owner, set)) &&
+		!node.dels.some((id) => set.has(id) && isActiveIn(id, set));
 
-	const apply = (id: string, f: Lifted, union: Union): Union => {
-		const removed = flags(f.del);
-		const owner: string[] = [];
-		const dels: string[][] = [];
-		let i = 0;
-		for (const isNew of flags(f.ins)) {
-			if (isNew) {
-				owner.push(id);
-				dels.push([]);
-			} else {
-				owner.push(union.owner[i]);
-				dels.push(removed[i] ? [...union.dels[i], id] : union.dels[i]);
-				i++;
-			}
-		}
-		return {
-			text: consolidate(S.complement(f.ins), union.text, f.ins, f.inserted),
+	const createNode =
+		(char: string, owner: string, right: Node | null): Node => ({
+			char,
 			owner,
-			dels,
+			dels: [],
+			right,
+			lefts: [],
+			rights: [],
+		});
+
+	/** The nodes under `root`, from left to right. */
+	const read = (root: Node): Node[] => {
+		const result: Node[] = [];
+		const visit = (node: Node): void => {
+			node.lefts.forEach(visit);
+			if (node !== root) result.push(node);
+			node.rights.forEach(visit);
 		};
+		visit(root);
+		return result;
 	};
 
-	const same = (a: Union, b: Union) =>
-		a.text === b.text &&
-		JSON.stringify([a.owner, a.dels.map((d) => d.slice().sort())]) ===
-			JSON.stringify([b.owner, b.dels.map((d) => d.slice().sort())]);
+	const insert = (root: Node, left: Node, text: string, op: Op): Node => {
+		const known = (node: Node) => node.owner === "" || op.seen.has(node.owner);
+		for (const char of text) {
+			const order = read(root);
+			const place = (node: Node | null) =>
+				node ? order.indexOf(node) : order.length;
+			const own = (node: Node) => known(node) || node.owner === op.id;
+			const right = order.slice(place(left) + 1).find(own) ?? null;
+			const node = createNode(char, op.id, right);
+			if (left.rights.some(own)) {
+				right!.lefts.push(node);
+				right!.lefts.sort((a, b) => (a.owner > b.owner ? -1 : 1));
+			} else {
+				left.rights.push(node);
+				left.rights.sort((a, b) =>
+					place(b.right) - place(a.right) || (a.owner > b.owner ? -1 : 1));
+			}
+			left = node;
+		}
+		return left;
+	};
 
-	const unionOf = (set: Set<string>): Union => {
-		const k = key(set);
-		const hit = unions.get(k);
-		if (hit) return hit;
-		let union: Union = {
-			text: base,
-			owner: Array.from(base, () => ""),
-			dels: Array.from(base, () => []),
-		};
-		const before = new Set<string>();
+	const build = (set: Set<string>): string => {
+		const root = createNode("", "", null);
+		let last = root;
+		for (const char of base) {
+			const node = createNode(char, "", null);
+			last.rights.push(node);
+			last = node;
+		}
+		// In order of id, each edit comes after all that its author had seen.
 		for (const id of Array.from(set).sort()) {
-			if (ops.get(id)!.edit) {
-				const f = form(id, before);
-				// Every edit must delete exactly the characters its author deleted.
-				if (pick(union.text, f.del, true) !== f.deleted) {
-					problems.push(`${id} deletes the wrong text`);
+			const op = ops.get(id)!;
+			if (!op.edit) continue;
+			const text = read(root).filter(
+				(node) =>
+					(node.owner === "" || op.seen.has(node.owner)) &&
+					isVisibleIn(node, op.seen),
+			);
+			for (const part of op.edit.operations()) {
+				if (part.type === "delete") {
+					const nodes = text.slice(part.start, part.end);
+					if (nodes.map((node) => node.char).join("") !== part.value) {
+						problems.push(`${id} deletes the wrong text`);
+					}
+					for (const node of nodes) node.dels.push(id);
 				}
-				union = apply(id, f, union);
 			}
-			before.add(id);
+			let at = 0;
+			for (const part of op.edit.operations()) {
+				if (part.type === "insert") {
+					insert(root, at ? text[at - 1] : root, part.value, op);
+				} else {
+					at = part.end;
+				}
+			}
 		}
-		unions.set(k, union);
-		return union;
+		return read(root)
+			.filter((node) => isVisibleIn(node, set))
+			.map((node) => node.char)
+			.join("");
 	};
-
-	// Edit `id` against the union string of `set`, which includes all it had seen.
-	function form(id: string, set: Set<string>): Lifted {
-		const k = id + "|" + key(set);
-		const hit = forms.get(k);
-		if (hit) return hit;
-		const op = ops.get(id)!;
-		const have = new Set(op.seen);
-		const start = unionOf(have);
-		const hidden = hiddenOf(start, have);
-		const [insAuthor, inserted, delAuthor, deleted] = factor(op.edit!);
-		let cur: Lifted = {
-			ins: S.interleave(insAuthor, hidden)[0],
-			inserted,
-			del: S.expand(delAuthor, hidden),
-			deleted,
-		};
-		for (const m of Array.from(set).sort()) {
-			if (op.seen.has(m)) continue;
-			if (!ops.get(m)!.edit) {
-				// A revert changes no characters.
-				have.add(m);
-				continue;
-			}
-			const from = unionOf(have);
-			const mf = form(m, have);
-			// Stepping by m must reach the union string of `have + m`, or the
-			// replay would depend on the path taken.
-			const stepped = apply(m, mf, from);
-			const next = unionOf(new Set(have).add(m));
-			if (!same(stepped, next)) {
-				problems.push(`path to ${m} is not canonical`);
-			}
-			// The later id goes first when insertions tie at one position.
-			cur = {
-				...cur,
-				ins: id > m
-					? S.interleave(cur.ins, mf.ins)[0]
-					: S.interleave(mf.ins, cur.ins)[1],
-				del: S.expand(cur.del, mf.ins),
-			};
-			have.add(m);
-		}
-		forms.set(k, cur);
-		return cur;
-	}
 
 	return {
 		textOf(set: Set<string>): string {
-			const union = unionOf(set);
-			return pick(union.text, hiddenOf(union, set), false);
+			const key = Array.from(set).sort().join(",");
+			let text = texts.get(key);
+			if (text === undefined) texts.set(key, (text = build(set)));
+			return text;
 		},
 		problems,
 	};
@@ -560,6 +524,80 @@ test("matches the reference: replicas which revert their own edits", () => {
 
 test("matches the reference: clients around a relaying server", () => {
 	runs(40, 4, 40, 0.4, true);
+});
+
+/**
+ * Runs copies whose people type as people do: a few characters at a time,
+ * forward from a cursor, which now and then steps back in front of what they
+ * just typed, or goes to one of a few places everyone uses. Returns a
+ * description of the first difference from the reference.
+ */
+function simulateTyping(nCopies: number, nSteps: number): string | null {
+	const base = "[]";
+	const copies = Array.from(
+		{length: nCopies},
+		(_, i) => new Copy(String(i), base),
+	);
+	const ops = new Map<string, Op>();
+	const reference = createReference(base, ops);
+	const messages: StateMessage[] = [];
+	const cursors = copies.map(() => 1);
+	const had = copies.map(() => new Set<string>());
+	let next = 0x4e00;
+	const receive = (i: number, message: StateMessage) => {
+		copies[i].receive(message);
+		for (const m of messages) {
+			if (copies[i].has(m.id)) had[i].add(refId(m.id));
+		}
+	};
+	const check = (i: number): string | null => {
+		const want = reference.textOf(had[i]);
+		return copies[i].value === want
+			? reference.problems[0] ?? null
+			: `site ${i}: got ${copies[i].value}, reference has ${want}`;
+	};
+	for (let step = 0; step < nSteps; step++) {
+		const i = ri(nCopies);
+		const copy = copies[i];
+		if (rnd() < 0.3 && messages.length) {
+			for (let n = ri(6); n >= 0; n--) {
+				receive(i, messages[ri(messages.length)]);
+			}
+		} else {
+			const start = rnd() < 0.3 ? 1 : cursors[i];
+			let at = Math.min(start, copy.value.length);
+			for (let n = ri(5); n >= 0; n--) {
+				const {length} = copy.value;
+				const seen = new Set(had[i]);
+				const edit = at > 0 && rnd() < 0.15
+					? new Edit([at - 1, copy.value[at - 1], "", length])
+					: new Edit([at, "", String.fromCharCode(next++), length]);
+				at += edit.parts[2] ? 1 : -1;
+				const message = copy.edit(edit);
+				messages.push(message);
+				ops.set(refId(message.id), {id: refId(message.id), seen, edit});
+				had[i].add(refId(message.id));
+			}
+			// In front of what was just typed, or behind it.
+			cursors[i] = rnd() < 0.5 ? start : at;
+		}
+		const problem = check(i);
+		if (problem) return problem;
+	}
+	for (let i = 0; i < nCopies; i++) {
+		for (const message of messages) receive(i, message);
+		const problem = check(i);
+		if (problem) return problem;
+	}
+	return null;
+}
+
+test("matches the reference: people typing at the same places", () => {
+	seed = 1;
+	for (let r = 0; r < 60; r++) {
+		const problem = simulateTyping(2 + ri(3), 20);
+		if (problem) Assert.unreachable(`run ${r}: ${problem}`);
+	}
 });
 
 // --- the basics ---
@@ -858,17 +896,75 @@ test("one edit each at the same place keeps each edit together", () => {
 	Assert.is(value, "[xyzabc]");
 });
 
-test("KNOWN GAP: typing backward at the same place interleaves", () => {
-	// Each character is inserted before the previous one. An insertion stays
-	// next to its left neighbour, which here is "[" for every character, so
-	// the two runs are woven together. Keeping them apart needs the right
-	// neighbour to be taken into account as well.
+test("typing backward at the same place keeps each run together", () => {
 	const value = typing((replica, text) =>
 		Array.from(text, (c) =>
 			replica.edit(new Edit([1, "", c, replica.value.length])),
 		),
 	);
-	Assert.is(value, "[zcybxa]");
+	Assert.is(value, "[zyxcba]");
+});
+
+/**
+ * What two people get who each type `steps` a character at a time, before
+ * either sees what the other did.
+ */
+function together(
+	value: string,
+	...steps: Array<Array<[at: number, text: string]>>
+): string {
+	const copies = [new Copy("a", value), new Copy("b", value)];
+	const sent = copies.map((copy, i) =>
+		steps[i].flatMap(([at, text]) =>
+			Array.from(text, (char, j) =>
+				copy.edit(new Edit([at + j, "", char, copy.value.length])),
+			),
+		),
+	);
+	for (const message of sent[1]) copies[0].receive(message);
+	for (const message of sent[0]) copies[1].receive(message);
+	Assert.is(copies[0].value, copies[1].value);
+	return copies[0].value;
+}
+
+test("lines opened above the same line stay whole", () => {
+	// Enter at the start of the line, up, and type: the line break goes in
+	// first, and the text in front of it.
+	Assert.is(
+		together(
+			"list:\nbread\n",
+			[[6, "\n"], [6, "milk"]],
+			[[6, "\n"], [6, "eggs"]],
+		),
+		"list:\neggs\nmilk\nbread\n",
+	);
+	// One opens a line that way, and the other types it and then Enter.
+	Assert.is(
+		together("bread\n", [[0, "milk\n"]], [[0, "\n"], [0, "eggs"]]),
+		"eggs\nmilk\nbread\n",
+	);
+});
+
+test("a title put above a body stays with it", () => {
+	Assert.is(
+		together(
+			"",
+			[[0, "\n"], [0, "Body A"], [0, "\n"], [0, "Title A"]],
+			[[0, "\n"], [0, "Body B"], [0, "\n"], [0, "Title B"]],
+		),
+		"Title B\nBody B\nTitle A\nBody A\n",
+	);
+});
+
+test("items added to the top of a list stay in each person's order", () => {
+	Assert.is(
+		together(
+			"bread\n",
+			[[0, "milk\n"], [0, "tea\n"]],
+			[[0, "eggs\n"], [0, "jam\n"]],
+		),
+		"jam\neggs\ntea\nmilk\nbread\n",
+	);
 });
 
 // --- trimming and snapshots ---

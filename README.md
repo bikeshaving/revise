@@ -155,6 +155,8 @@ Every `EditableState` is a copy of its document which can be kept in sync
 with other copies by exchanging messages. Each local edit produces one small
 message, which is sent once. Messages may arrive in any order and more than
 once, and copies which have received the same messages hold the same text.
+When people type at the same place before seeing each other's text, what
+each one typed stays together.
 How messages travel is up to you: a server which relays them holds a copy
 like any other, and so does each peer in a network without one.
 
