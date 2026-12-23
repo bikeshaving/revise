@@ -333,6 +333,9 @@ any number of documents, with a client page. Run it with
 Only this machine can connect, as there is no sign-in. To try it from a phone
 on a network you trust, set `HOST=0.0.0.0`.
 
+- "Review changes" compares any two points of the history: what changed, by
+  whom, with a button to reject each change. `changes.ts` groups the edits
+  into changes.
 - New clients join from a snapshot. Clients which reconnect are sent what
   they missed and resend what they made offline. Everyone sees where the
   others are.

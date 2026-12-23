@@ -303,11 +303,13 @@ Give those when you make the state, and set `room` whenever sharing starts. The 
 
 - **`read(version): string`** — The text as of a version.
 
-- **`compare(from?, to?): ReviewSpan[]`** — The text of two versions as one, in runs. From the start of the history to now, if not given. Each run has:
+- **`compare(from?, to?, options?): ReviewSpan[]`** — The text of two versions as one, in runs. From the start of the history to now, if not given. Each run has:
   - `text`
   - `change` — `"insert"` if only the later version has it, `"delete"` if only the earlier one does, or null if both do.
   - `id` — The edit which typed it, or null if the document began with it. The second part of an id is the copy which made the edit.
   - `by` — The edits which made the change.
+
+  With `{gone: true}`, there are also runs with a `change` of `"gone"`: text typed after the earlier version and taken out before the later one. If someone types "cat" and then replaces it with "dog", rejecting only the second edit brings "cat" back. To reject both as one change, revert the edits of the gone run too.
 
 - **`messages: StateMessage[]`** — Every edit, in order. For a timeline, add them to a version one at a time.
 

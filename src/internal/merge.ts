@@ -1542,9 +1542,10 @@ export interface ReviewSpan {
 
 	/**
 	 * Whether the text is only in the later version, only in the earlier one,
-	 * or, if null, in both.
+	 * or, if null, in both. If "gone", it is in neither: it was typed after the
+	 * one and taken out before the other.
 	 */
-	change: "insert" | "delete" | null;
+	change: "insert" | "delete" | "gone" | null;
 
 	/** The edit which first typed the text, or null if the document began with it. */
 	id: EditId | null;
@@ -1552,7 +1553,8 @@ export interface ReviewSpan {
 	/**
 	 * The edits which made the change: to reject it, give them to `revert()`.
 	 * An edit may have changed other spans too, such as one which replaced a
-	 * word. Empty if nothing changed.
+	 * word. Empty if nothing changed. For text which is gone, the edit which
+	 * typed it and those which took it out.
 	 */
 	by: EditId[];
 }
@@ -1644,22 +1646,54 @@ export class Review {
 	 * The text of two versions as one, in runs which say what changed from the
 	 * first to the second. From the start of the history to the end, if not
 	 * given: then the runs which are not deleted are the text now, each with
-	 * the edit which typed it. Text which came and went in between is left out.
+	 * the edit which typed it.
+	 *
+	 * Text which came and went in between is left out, unless `gone` is set. To
+	 * reject only the last of the edits in one place would bring it back, so an
+	 * app which rejects several edits as one change needs to know of it.
 	 */
-	compare(from?: StateVersion, to?: StateVersion): ReviewSpan[] {
+	compare(
+		from?: StateVersion,
+		to?: StateVersion,
+		{gone = false}: {gone?: boolean} = {},
+	): ReviewSpan[] {
 		const before = from ? this[_seen](from) : this[_trimmed];
 		const after = to ? this[_seen](to) : this[_version];
 		const spans: ReviewSpan[] = [];
 		for (const segment of this[_segments]) {
 			const was = isVisibleIn(segment, before);
 			const is = isVisibleIn(segment, after);
-			if (!was && !is) {
-				continue;
+			const id = segment.ins && segment.ins.id;
+			let change: ReviewSpan["change"] = null;
+			let by: EditId[] = [];
+			if (was !== is) {
+				change = is ? "insert" : "delete";
+				by = causesOf(segment, before, after);
+			} else if (!is) {
+				if (
+					!gone ||
+					!segment.ins ||
+					hasSeen(before, segment.ins) ||
+					!hasSeen(after, segment.ins)
+				) {
+					continue;
+				}
+
+				change = "gone";
+				by = [
+					segment.ins,
+					...segment.ins.revertedBy ?? [],
+					...segment.dels ?? [],
+				]
+					.filter(
+						(entry) =>
+							entry === segment.ins ||
+						(hasSeen(after, entry) && isActiveIn(entry, after)),
+					)
+					.map((entry) => entry.id)
+					.sort(compareIds);
 			}
 
-			const id = segment.ins && segment.ins.id;
-			const by = was === is ? [] : causesOf(segment, before, after);
-			const change = was === is ? null : is ? "insert" : "delete";
 			const last = spans[spans.length - 1];
 			if (
 				last &&

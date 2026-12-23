@@ -12,12 +12,18 @@ import type {Context} from "@b9g/crank/crank.js";
 import {renderer} from "@b9g/crank/dom.js";
 import {Editable} from "@b9g/crankeditable";
 import type {ContentAreaElement} from "@b9g/revise/contentarea.js";
-import {MessageDecoder, MessageEncoder} from "@b9g/revise/format.js";
+import {
+	decodeMessages,
+	MessageDecoder,
+	MessageEncoder,
+} from "@b9g/revise/format.js";
 import {EditableState, TrimmedError} from "@b9g/revise/state.js";
-import type {StateMessage, StateVersion} from "@b9g/revise/state.js";
+import type {EditId, StateMessage, StateVersion} from "@b9g/revise/state.js";
 
+import {keyOf} from "./changes.ts";
 import {covers, PROTOCOL} from "./protocol.ts";
 import type {ToClient, ToServer} from "./protocol.ts";
+import {colorOf, ReviewPane} from "./review.tsx";
 
 const _generation = Symbol.for("Link._generation");
 const _upAt = Symbol.for("Link._upAt");
@@ -315,16 +321,6 @@ function marksOf(
 	return marks;
 }
 
-/** A color for a copy, the same wherever it is shown. */
-function colorOf(id: string): string {
-	let hash = 0;
-	for (const char of id) {
-		hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
-	}
-
-	return `hsl(${hash % 360} 70% 42%)`;
-}
-
 /**
  * The carets and selections of the others, drawn over the editor beside it.
  * Where they go is measured once the text is in the page.
@@ -409,6 +405,73 @@ function *Client(this: Context) {
 		others.clear();
 	};
 
+	/** Every edit so far, while they are being reviewed. */
+	let history: Map<string, StateMessage> | undefined;
+	let loaded = false;
+
+	/** Edits to take back once this client has all of the history. */
+	let rejected: EditId[] | undefined;
+
+	const record = (messages: StateMessage[]): void => {
+		for (const message of messages) {
+			history?.set(keyOf(message.id), message);
+		}
+	};
+
+	const openReview = async (): Promise<void> => {
+		// The page has only the end of the history, and not when edits were
+		// made. The server has it all. Edits made meanwhile are recorded too.
+		const opened = history = new Map<string, StateMessage>();
+		loaded = false;
+		record(unconfirmed);
+		state?.select(undefined);
+		this.refresh();
+		try {
+			const response = await fetch("history", {cache: "no-store"});
+			if (!response.ok) {
+				throw new Error(`The server said ${response.status}`);
+			}
+
+			const messages = decodeMessages(
+				new Uint8Array(await response.arrayBuffer()),
+			);
+			if (history === opened) {
+				this.refresh(() => {
+					record(messages);
+					loaded = true;
+				});
+			}
+		} catch (err) {
+			console.error(err);
+			if (history === opened) {
+				this.refresh(() => {
+					history = undefined;
+				});
+			}
+		}
+	};
+
+	const reject = (ids: EditId[]): string => {
+		try {
+			return state!.revert(ids)
+				? "Rejected."
+				: "There was nothing left of it to take back.";
+		} catch (err) {
+			if (!(err instanceof TrimmedError)) {
+				throw err;
+			} else if (!link.open || !welcomed) {
+				return "That change is from before this page was opened. Reconnect to reject it.";
+			}
+
+			// Start again from a snapshot of everything, then take it back.
+			rejected = ids;
+			whole = true;
+			attempts = 0;
+			link.kill();
+			return "Rejected.";
+		}
+	};
+
 	const sendEdits = (messages: StateMessage[]): void => {
 		if (messages.length) {
 			link.send(encoder.encode(messages));
@@ -438,6 +501,7 @@ function *Client(this: Context) {
 			try {
 				for (const message of messages) {
 					link.json += jsonSize(message);
+					record([message]);
 					state?.receive(message);
 				}
 			} catch (err) {
@@ -484,6 +548,7 @@ function *Client(this: Context) {
 						now: Date.now,
 						send(message) {
 							unconfirmed.push(message);
+							record([message]);
 							if (welcomed) {
 								sendEdits([message]);
 							}
@@ -502,7 +567,14 @@ function *Client(this: Context) {
 
 						confirm(data.snapshot.trimmed);
 						sendEdits(unconfirmed);
-						state.select(last.selection);
+						if (!history) {
+							state.select(last.selection);
+						}
+					}
+
+					if (rejected) {
+						state.revert(rejected);
+						rejected = undefined;
 					}
 				} else {
 					// What this client missed follows the welcome.
@@ -593,7 +665,10 @@ function *Client(this: Context) {
 						? "Connecting…"
 						: `Reconnecting in ${Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))}s`;
 		yield (
-			<main data-connected={String(connected)}>
+			<main
+				data-connected={String(connected)}
+				class={history ? "reviewing" : ""}
+			>
 				<header>
 					<strong>{id ?? "…"}</strong>
 					<button
@@ -626,12 +701,27 @@ function *Client(this: Context) {
 					>
 						Redo
 					</button>
+					<button
+						aria-pressed={String(!!history)}
+						disabled={!state || (!history && !connected)}
+						onclick={() => {
+							if (history) {
+								this.refresh(() => {
+									history = undefined;
+								});
+							} else {
+								void openReview();
+							}
+						}}
+					>
+						{history ? "Back to editing" : "Review changes"}
+					</button>
 					<span class="status">
 						{status}
 						{unconfirmed.length ? ` · ${unconfirmed.length} unconfirmed` : ""}
 					</span>
 				</header>
-				<fieldset class="network">
+				<fieldset class="network" hidden={!!history}>
 					<legend>Network</legend>
 					<label>
 						Latency
@@ -687,7 +777,27 @@ function *Client(this: Context) {
 						{formatBytes(link.json)} as JSON
 					</span>
 				</fieldset>
-				{state
+				{state && history
+					? loaded
+						? (
+							<ReviewPane
+								messages={history}
+								onreject={(ids: EditId[]) => {
+									let result = "";
+									this.refresh(() => {
+										result = reject(ids);
+									});
+									return result;
+								}}
+								onundo={state.canUndo()
+									? () => this.refresh(() => {
+										state!.undo();
+									})
+									: undefined}
+							/>
+						)
+						: <p>Loading the history…</p>
+					: state
 					? (
 						<div class="document">
 							<Editable state={state} onstatechange={() => this.refresh()}>

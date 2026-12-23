@@ -7,12 +7,12 @@
 		<style>
 			body {
 				font: 16px/1.5 system-ui, sans-serif;
-				max-width: 40rem;
 				margin: 2rem auto;
 				padding: 0 1rem;
 			}
 			header {
 				display: flex;
+				flex-wrap: wrap;
 				gap: 0.75rem;
 				align-items: center;
 				margin-bottom: 0.75rem;
@@ -79,6 +79,172 @@
 				color: white;
 				font: 11px/1.4 system-ui, sans-serif;
 				white-space: nowrap;
+			}
+			main {
+				margin: 0 auto;
+				max-width: 40rem;
+			}
+			main.reviewing {
+				max-width: 64rem;
+			}
+			.network[hidden] {
+				display: none;
+			}
+			.timeline {
+				position: relative;
+				height: 44px;
+			}
+			.bars {
+				display: flex;
+				gap: 1px;
+				position: absolute;
+				inset: 0 8px 16px;
+			}
+			.bars i {
+				flex: 1;
+				border-radius: 2px;
+				opacity: 0.2;
+			}
+			.bars i.in {
+				opacity: 0.85;
+			}
+			/* Two handles on one track: only the handles take the pointer. */
+			.timeline input {
+				appearance: none;
+				position: absolute;
+				inset: auto 0 0;
+				width: 100%;
+				height: 44px;
+				margin: 0;
+				background: none;
+				pointer-events: none;
+			}
+			.timeline input::-webkit-slider-thumb {
+				appearance: none;
+				box-sizing: border-box;
+				width: 16px;
+				height: 44px;
+				border: 7px solid transparent;
+				border-width: 0 6px;
+				border-radius: 8px;
+				background: #222 padding-box;
+				cursor: ew-resize;
+				pointer-events: auto;
+			}
+			.timeline input::-moz-range-thumb {
+				box-sizing: border-box;
+				width: 16px;
+				height: 44px;
+				border: 0 solid transparent;
+				border-width: 0 6px;
+				border-radius: 8px;
+				background: #222 padding-box;
+				cursor: ew-resize;
+				pointer-events: auto;
+			}
+			.timeline input:focus-visible {
+				outline: 2px solid #4b8bf5;
+				outline-offset: 2px;
+			}
+			.bounds {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 0.5rem 1rem;
+				align-items: center;
+				justify-content: space-between;
+				margin: 0.5rem 0 1rem;
+				font-size: 14px;
+			}
+			.views button[aria-pressed="true"] {
+				background: #222;
+				color: white;
+			}
+			.columns {
+				display: grid;
+				grid-template-columns: minmax(0, 1fr) 20rem;
+				gap: 1.5rem;
+				align-items: start;
+			}
+			@media (max-width: 720px) {
+				.columns {
+					grid-template-columns: minmax(0, 1fr);
+				}
+			}
+			.reviewed {
+				font: 15px/1.7 ui-monospace, monospace;
+				white-space: pre-wrap;
+				overflow-wrap: anywhere;
+				border: 1px solid #ccc;
+				border-radius: 6px;
+				padding: 0.75rem;
+				min-height: 8rem;
+			}
+			.reviewed ins,
+			.reviewed del {
+				border-radius: 2px;
+				cursor: pointer;
+			}
+			.reviewed ins {
+				text-decoration-thickness: 2px;
+				text-underline-offset: 3px;
+			}
+			.side {
+				font-size: 14px;
+			}
+			.side p {
+				margin: 0 0 0.75rem;
+			}
+			.notice:empty {
+				display: none;
+			}
+			.notice button {
+				margin-left: 0.5rem;
+			}
+			.hint {
+				color: #666;
+			}
+			.changes,
+			.authors {
+				list-style: none;
+				margin: 0;
+				padding: 0;
+			}
+			.changes li {
+				display: flex;
+				gap: 0.5rem;
+				align-items: center;
+				border-left: 3px solid;
+				margin-bottom: 0.5rem;
+				padding-right: 0.5rem;
+			}
+			.changes li.active {
+				background: #f1f1f1;
+			}
+			.changes .what {
+				flex: 1;
+				min-width: 0;
+				border: 0;
+				padding: 0.25rem 0.5rem;
+				background: none;
+				color: inherit;
+				font: inherit;
+				text-align: left;
+				overflow-wrap: anywhere;
+				cursor: pointer;
+			}
+			.changes small {
+				display: block;
+				color: #666;
+			}
+			.authors li {
+				display: flex;
+				gap: 0.5rem;
+				align-items: center;
+			}
+			.authors i {
+				width: 12px;
+				height: 12px;
+				border-radius: 3px;
 			}
 			.editable:focus {
 				border-color: #4b8bf5;

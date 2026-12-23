@@ -303,6 +303,113 @@ test.describe("Collaboration server", () => {
 	});
 });
 
+test.describe("Reviewing the history", () => {
+	const open = async (browser: Browser, name: string): Promise<Page> => {
+		const page = await (await browser.newContext()).newPage();
+		opened.push(page);
+		await page.goto(`http://localhost:${port}/d/${name}/`);
+		await expect(page.locator("main")).toHaveAttribute(
+			"data-connected",
+			"true",
+		);
+		return page;
+	};
+	const review = async (page: Page): Promise<void> => {
+		await page.getByRole("button", {name: "Review changes"}).click();
+		await expect(page.locator(".review")).toBeVisible();
+	};
+
+	test("a change can be rejected, and the rejection undone", async ({
+		browser,
+	}) => {
+		const a = await open(browser, "review");
+		const b = await open(browser, "review");
+		const start = await value(a);
+		await typeAt(a, 0, "Hello. ");
+		await typeAt(
+			b,
+			(await converged([a, b], ["Hello. "])).indexOf("\n"),
+			" Bye.",
+		);
+		const both = await converged([a, b], ["Hello. ", " Bye."]);
+
+		await review(b);
+		const changes = b.locator(".changes li");
+		await expect(changes).toHaveCount(2);
+		await expect(changes.nth(0)).toContainText("Added “Hello.”");
+		await expect(changes.nth(1)).toContainText("Added “Bye.”");
+		await expect(b.locator(".reviewed ins")).toHaveText(["Hello. ", " Bye."]);
+
+		await changes.nth(0).getByRole("button", {name: "Reject"}).click();
+		await expect.poll(() => value(a)).toBe(endOfFirstLine(start, " Bye."));
+		await expect(changes).toHaveCount(1);
+		await b.locator(".notice").getByRole("button", {name: "Undo"}).click();
+		await expect.poll(() => value(a)).toBe(both);
+		await expect(changes).toHaveCount(2);
+
+		// What others type meanwhile shows up as well.
+		await typeAt(a, both.length, "More");
+		await expect(changes).toHaveCount(3);
+		await b.getByRole("button", {name: "Back to editing"}).click();
+		await converged([a, b], ["More"]);
+	});
+
+	test("the timeline shows the text as it was", async ({browser}) => {
+		const a = await open(browser, "timeline");
+		const start = await value(a);
+		await typeAt(a, 0, "12345");
+		await expect(a.locator(".status")).not.toContainText("unconfirmed");
+		await review(a);
+		const to = a.getByRole("slider", {name: "Compare to"});
+		await to.focus();
+		await a.keyboard.press("ArrowLeft");
+		await a.keyboard.press("ArrowLeft");
+		await expect(a.locator(".reviewed ins")).toHaveText(["123"]);
+		await expect(a.getByRole("button", {name: "Reject"})).toHaveCount(0);
+		await a.getByRole("button", {name: "Who wrote what"}).click();
+		await expect(a.locator(".reviewed")).toHaveText("123" + start);
+		await expect(a.locator(".reviewed span")).toHaveCount(2);
+	});
+
+	test("a change which the page has trimmed can be rejected", async ({
+		browser,
+	}) => {
+		test.setTimeout(60_000);
+		const a = await open(browser, "trimmed");
+		const start = await value(a);
+		await typeAt(a, 0, "Old. ");
+		await expect(a.locator(".status")).not.toContainText("unconfirmed");
+		await a.context().close();
+		opened.splice(opened.indexOf(a), 1);
+
+		// Once its author is forgotten, the server lets go of the edits.
+		const b = await open(browser, "trimmed");
+		await expect
+			.poll(
+				async () => (await (await b.request.get(
+					`http://localhost:${port}/d/trimmed/state`,
+				)).json()).size,
+				{timeout: 30_000},
+			)
+			.toBe(0);
+		const c = await open(browser, "trimmed");
+		await typeAt(c, 0, "New. ");
+		await converged([b, c], ["New. Old. "]);
+		await review(c);
+		await c.locator(".changes li", {hasText: "Old."})
+			.getByRole("button", {name: "Reject"})
+			.click();
+		await expect.poll(() => value(b), {timeout: 15_000}).toBe("New. " + start);
+		await expect(c.locator(".changes li")).toHaveCount(1);
+
+		// Undo still works, for the rejection and what came before it.
+		await c.locator(".notice").getByRole("button", {name: "Undo"}).click();
+		await expect.poll(() => value(b)).toBe("New. Old. " + start);
+		await c.getByRole("button", {name: "Undo", exact: true}).first().click();
+		await expect.poll(() => value(b)).not.toContain("New. ");
+	});
+});
+
 test.describe("Collaboration server with a data file", () => {
 	test("clients carry on across a restart", async ({browser}) => {
 		test.setTimeout(90_000);

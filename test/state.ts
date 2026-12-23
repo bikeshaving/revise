@@ -1648,6 +1648,35 @@ collabTest(
 	},
 );
 
+collabTest("a review can tell what came and went", () => {
+	const state = new EditableState({id: "a", value: "The cat."});
+	const start = state.version;
+	state.setValue("The big cat.");
+	const middle = state.version;
+	state.applyEdit(new Edit([4, "big", "old", 12]));
+	const [big, old] = state.review().messages.map((message) => message.id);
+	const changes = (from?: Record<string, number>) =>
+		state.review().compare(from, undefined, {gone: true})
+			.filter((span) => span.change);
+	Assert.equal(changes(start).sort((a, b) => a.text < b.text ? -1 : 1), [
+		{text: " ", change: "insert", id: big, by: [big]},
+		{text: "big", change: "gone", id: big, by: [big, old]},
+		{text: "old", change: "insert", id: old, by: [old]},
+	]);
+	Assert.not(state.review().compare(start).some((span) => span.text === "big"));
+	Assert.not(changes(middle).some((span) => span.change === "gone"));
+
+	// The last edit alone brings back what it replaced.
+	state.revert([old]);
+	Assert.is(state.value, "The big cat.");
+	state.undo();
+	state.revert([big, old]);
+	Assert.is(state.value, "The cat.");
+	const {id} = state.review().messages[state.review().messages.length - 1];
+	const gone = changes(start).find((span) => span.text === "big")!;
+	Assert.ok(gone.by.some((by) => by[0] === id[0]));
+});
+
 collabTest("a review of a long history, trimmed or packed", () => {
 	const {states: [a, b], sync} = network("start", ["a", "b"]);
 	for (let i = 0; i < 5000; i++) {
