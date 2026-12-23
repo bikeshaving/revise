@@ -1,4 +1,4 @@
-import {Edit} from "./edit.js";
+import {Edit} from "../edit.js";
 import type {EditId} from "./message.js";
 
 /**

@@ -63,7 +63,7 @@
   },
   "devDependencies": {
     "@b9g/eslint-config": "^0.1.10",
-    "@b9g/libuild": "^0.2.25",
+    "@b9g/libuild": "^0.2.38",
     "@eslint/js": "^10.0.1",
     "@playwright/test": "^1.58.2",
     "@stylistic/eslint-plugin": "^5.10.0",

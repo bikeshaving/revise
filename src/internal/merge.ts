@@ -1,4 +1,4 @@
-import {Edit} from "./edit.js";
+import {Edit} from "../edit.js";
 import {checkClock, compareIds} from "./message.js";
 import type {EditId, StateMessage, StateVersion} from "./message.js";
 import {synthesize} from "./parts.js";

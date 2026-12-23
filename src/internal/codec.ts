@@ -13,7 +13,7 @@
  * and in order, as over a WebSocket or from a file. Messages which may
  * arrive in any order should each be a stream of their own.
  */
-import {Edit} from "./edit.js";
+import {Edit} from "../edit.js";
 import {checkClock} from "./message.js";
 import type {EditId, StateMessage} from "./message.js";
 
