@@ -325,7 +325,7 @@ part of it, and what changed:
 - `review(): Review` — Replays the history. `read(version)` is the text as of a
   version, and `compare(from?, to?)` is the text of two versions in runs, each
   with whether it was inserted or deleted, the edit which typed it, and the
-  edits which made the change.
+  edits which made the change. `receive(message)` keeps it up to date.
 - `revert(ids): Edit | null` — Takes back any edits, whoever made them, as a
   new edit which undo can take back: `state.revert(span.by)` rejects a change.
 

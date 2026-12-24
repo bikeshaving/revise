@@ -794,7 +794,8 @@ export class EditableState {
 
 	/**
 	 * The history of the document, for an app to show what it was, and what
-	 * changed since, by whom. It goes back to what was last trimmed. For more,
+	 * changed since, by whom. It goes back to what was last trimmed. To keep it
+	 * up to date, give it the messages which this sends and receives. For more,
 	 * or to know the times and authors of edits, which a state does not keep,
 	 * keep the messages yourself, and review a state made from those.
 	 */

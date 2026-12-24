@@ -301,12 +301,13 @@ Give those when you make the state, and set `room` whenever sharing starts. The 
 
 ### Reviewing history
 
-**`review(): Review`** replays the history, to show what the document was and what has changed since, by whom. It is as of when you call it. It takes a few hundred bytes for each edit, so let go of it when done.
+**`review(): Review`** replays the history, to show what the document was and what has changed since, by whom. It is as of when you call it, and `receive()` keeps it up to date. It takes a few hundred bytes for each edit, so let go of it when done.
 
 - **`read(version): string`** — The text as of a version.
 
 - **`compare(from?, to?, options?): ReviewSpan[]`** — The text of two versions as one, in runs. From the start of the history to now, if not given. Each run has:
   - `text`
+  - `start` — Where it starts in the text of the runs put together, leaving out any which are gone.
   - `change` — `"insert"` if only the later version has it, `"delete"` if only the earlier one does, or null if both do.
   - `id` — The edit which typed it, or null if the document began with it. The second part of an id is the copy which made the edit.
   - `by` — The edits which made the change.
@@ -314,6 +315,10 @@ Give those when you make the state, and set `room` whenever sharing starts. The 
   With `{gone: true}`, there are also runs with a `change` of `"gone"`: text typed after the earlier version and taken out before the later one. If someone types "cat" and then replaces it with "dog", rejecting only the second edit brings "cat" back. To reject both as one change, revert the edits of the gone run too.
 
 - **`messages: StateMessage[]`** — Every edit, in order. For a timeline, add them to a version one at a time.
+
+- **`version: StateVersion`** — The latest version it has.
+
+- **`receive(message)`** — Takes in an edit made since, for a page which stays up to date without replaying the history each time. Give it each message the state sends or receives, in any order. To catch up all at once, give it each of `state.since(review.version)`.
 
 **`revert(ids): Edit | null`** takes back the given edits, whoever made them, and leaves every other in place. It is a new edit, so the history keeps both, and `undo()` takes it back. An edit is taken back whole, everywhere it changed the text.
 
@@ -332,7 +337,23 @@ const change = spans.find((span) => span.change);
 if (change) state.revert(change.by);
 ```
 
-Typing makes a run for each keystroke, so group them as suits your page: by author, by place, or by time. A state does not keep the time or author of each message. If you store the messages, look those up by id. To review a stored history which goes back further than the state does, make a state from it:
+Typing makes a run for each keystroke, so group them as suits your page: by author, by place, or by time. Lines are often added at the end of another line, so an insertion can begin with a line break: to take someone to a change, skip any line breaks it starts with.
+
+A state does not keep the time or author of each message, but `send` gets every edit, undo and redo made here, whether or not there is anyone to send it to. Note the time of each there, and of others' where you call `receive()`:
+
+```js
+const times = new Map();
+const state = new EditableState({
+  now: Date.now,
+  send: (message) => times.set(message.id.join(), message.time),
+});
+// ... later
+const madeAt = change.by.map((id) => times.get(id.join()));
+```
+
+To show what changed since a file was last saved, keep `state.version` each time you write it, and give that to `compare()`.
+
+To review a stored history which goes back further than the state does, make a state from it:
 
 ```js
 const past = new EditableState({

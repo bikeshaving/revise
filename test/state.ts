@@ -1527,19 +1527,19 @@ collabTest("a review says who typed what, and what changed", () => {
 	Assert.is(review.read(a.version), a.value);
 	const [first, second] = review.messages.map((message) => message.id);
 	Assert.equal(review.compare(middle), [
-		{text: "The ", change: null, id: null, by: []},
-		{text: "black ", change: null, id: first, by: []},
-		{text: "cat", change: "delete", id: null, by: [second]},
-		{text: "dog", change: "insert", id: second, by: [second]},
-		{text: " sat.", change: null, id: null, by: []},
+		{text: "The ", start: 0, change: null, id: null, by: []},
+		{text: "black ", start: 4, change: null, id: first, by: []},
+		{text: "cat", start: 10, change: "delete", id: null, by: [second]},
+		{text: "dog", start: 13, change: "insert", id: second, by: [second]},
+		{text: " sat.", start: 16, change: null, id: null, by: []},
 	]);
 
 	// Backward, the same change the other way.
 	Assert.equal(
 		review.compare(a.version, middle).filter((span) => span.change),
 		[
-			{text: "cat", change: "insert", id: null, by: [second]},
-			{text: "dog", change: "delete", id: second, by: [second]},
+			{text: "cat", start: 10, change: "insert", id: null, by: [second]},
+			{text: "dog", start: 13, change: "delete", id: second, by: [second]},
 		],
 	);
 
@@ -1648,6 +1648,89 @@ collabTest(
 	},
 );
 
+collabTest("a review can be kept up to date", () => {
+	let seed = 9;
+	const random = (n: number): number =>
+		Math.floor(
+			(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) /
+				0x80000000 *
+			n,
+		);
+	let late = 0;
+	for (let run = 0; run < 150; run++) {
+		const {states, sync} = network("abcdef", ["a", "b", "c"]);
+		const act = (count: number): void => {
+			for (let i = 0; i < count; i++) {
+				const state = states[random(3)];
+				const {value} = state;
+				const at = random(value.length + 1);
+				const action = random(10);
+				if (action === 0) {
+					state.undo();
+				} else if (action === 1) {
+					state.redo();
+				} else {
+					state.applyEdit(
+						new Edit([
+							at,
+							value.slice(at, at + random(3)),
+							"xyz".slice(random(4)),
+							value.length,
+						]).normalize(),
+					);
+				}
+
+				if (!random(4)) {
+					sync();
+				}
+			}
+		};
+
+		act(10);
+		const review = states[0].review();
+		act(20);
+		sync();
+		// Some again, and in any order, so that some wait and some come late.
+		const {messages} = states[1].snapshot();
+		for (const message of [...messages, ...messages.slice(5)]
+			.map((message) => ({message, at: random(1000)}))
+			.sort((a, b) => a.at - b.at)
+			.map(({message}) => message)) {
+			const before = review.messages.length;
+			review.receive(message);
+			late +=
+				review.messages.length > before &&
+			review.messages[review.messages.length - 1].id !== message.id
+					? 1
+					: 0;
+		}
+
+		const fresh = states[0].review();
+		Assert.equal(review.version, states[0].version, `run ${run}`);
+		Assert.equal(
+			review.messages.map(({id}) => id),
+			fresh.messages.map(({id}) => id),
+		);
+		const middle = Object.fromEntries(
+			fresh.messages.slice(0, 12).map(({id: [clock, site]}) => [site, clock]),
+		);
+		for (const from of [undefined, middle]) {
+			const spans = review.compare(from, undefined, {gone: true});
+			Assert.equal(spans, fresh.compare(from, undefined, {gone: true}));
+			const shown = spans.filter(({change}) => change !== "gone");
+			const text = shown.map((span) => span.text).join("");
+			for (const span of shown) {
+				Assert.is(
+					text.slice(span.start, span.start + span.text.length),
+					span.text,
+				);
+			}
+		}
+	}
+
+	Assert.ok(late > 100);
+});
+
 collabTest("a review can tell what came and went", () => {
 	const state = new EditableState({id: "a", value: "The cat."});
 	const start = state.version;
@@ -1657,7 +1740,8 @@ collabTest("a review can tell what came and went", () => {
 	const [big, old] = state.review().messages.map((message) => message.id);
 	const changes = (from?: Record<string, number>) =>
 		state.review().compare(from, undefined, {gone: true})
-			.filter((span) => span.change);
+			.filter((span) => span.change)
+			.map(({text, change, id, by}) => ({text, change, id, by}));
 	Assert.equal(changes(start).sort((a, b) => a.text < b.text ? -1 : 1), [
 		{text: " ", change: "insert", id: big, by: [big]},
 		{text: "big", change: "gone", id: big, by: [big, old]},
@@ -1701,6 +1785,16 @@ collabTest("a review of a long history, trimmed or packed", () => {
 		"TrimmedError");
 	Assert.is(rest.read(a.version), a.value);
 	Assert.is(rest.compare().map((span) => span.text).join(""), a.value);
+
+	// It goes on from there, but cannot place an edit from before.
+	b.applyEdit(new Edit([0, "", "more ", b.value.length]));
+	const [message] = b.since(a.version);
+	rest.receive(message);
+	Assert.is(rest.read(b.version), b.value);
+	Assert.throws(() =>
+		rest.receive({id: [1, "c"], parents: [], edit: [0, "", "x", 5]}), (
+		err: Error,
+	) => err.name === "TrimmedError");
 });
 
 collabTest(

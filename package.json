@@ -54,6 +54,7 @@
   "scripts": {
     "build": "libuild build",
     "publish": "libuild publish",
+    "push-build": "scripts/push-build.sh",
     "test": "playwright-test \"test/**/*.ts\" --runner uvu",
     "test:e2e": "NODE_PATH=website/node_modules bun e2e/build.ts && playwright test",
     "typecheck": "tsc --noEmit",

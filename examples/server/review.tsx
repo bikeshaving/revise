@@ -13,9 +13,6 @@ import type {Change, Run} from "./changes.ts";
 /** How many bars the timeline has at most. */
 const BARS = 120;
 
-/** How long to wait for more edits before replaying the history again. */
-const SETTLE = 300;
-
 /** A color for a copy, the same wherever it is shown. */
 export function colorOf(id: string, alpha = 1): string {
 	let hash = 0;
@@ -88,9 +85,9 @@ export function *ReviewPane(this: Context<ReviewPaneProps>, {
 	onreject,
 	onundo,
 }: ReviewPaneProps): Generator<CrankElement> {
-	let review: Review;
-	let replayed = -1;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	// The document began empty: the first edit wrote what it started with.
+	const review: Review = new EditableState({id: "review"}).review();
+	let received = 0;
 	let from: number | undefined;
 
 	/** Undefined for the latest, however many more come. */
@@ -100,25 +97,6 @@ export function *ReviewPane(this: Context<ReviewPaneProps>, {
 	let notice = "";
 	let bars: Array<{author: string; size: number}> = [];
 	let shown: {key: string; runs: Run[]; changes: Change[]} | undefined;
-	this.cleanup(() => clearTimeout(timer));
-
-	const replay = (): void => {
-		clearTimeout(timer);
-		timer = undefined;
-		replayed = messages.size;
-		// The document began empty: the first edit wrote what it started with.
-		review = new EditableState({
-			id: "review",
-			snapshot: {
-				base: "",
-				trimmed: {},
-				heads: [],
-				messages: [...messages.values()],
-			},
-		}).review();
-		bars = barsOf(review.messages);
-		shown = undefined;
-	};
 
 	const nameOf = (change: Change): string => keyOf(change.ids[0]);
 
@@ -144,13 +122,17 @@ export function *ReviewPane(this: Context<ReviewPaneProps>, {
 	};
 
 	for ({messages, onreject, onundo} of this) {
-		if (replayed < 0) {
-			replay();
-		} else if (messages.size !== replayed && timer === undefined) {
-			timer = setTimeout(() => this.refresh(replay), SETTLE);
+		if (messages.size !== received) {
+			for (const message of [...messages.values()].slice(received)) {
+				review.receive(message);
+			}
+
+			received = messages.size;
+			bars = barsOf(review.messages);
+			shown = undefined;
 		}
 
-		const all = review!.messages;
+		const all = review.messages;
 		const count = all.length;
 		// Not what the server began the document with.
 		from ??= Math.max(0, all.findIndex(({id}) => id[1] !== "server"));
@@ -165,7 +147,7 @@ export function *ReviewPane(this: Context<ReviewPaneProps>, {
 
 		const key = `${first} ${last}`;
 		if (shown?.key !== key) {
-			const spans = review!.compare(
+			const spans = review.compare(
 				versionAt(all, first),
 				versionAt(all, last),
 				{gone: true},

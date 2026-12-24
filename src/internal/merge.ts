@@ -1531,14 +1531,20 @@ function placeIndex(
 	return result;
 }
 
-const _segments = Symbol.for("Review._segments");
-const _trimmed = Symbol.for("Review._trimmed");
-const _version = Symbol.for("Review._version");
+const _log = Symbol.for("Review._log");
+const _cursor = Symbol.for("Review._cursor");
+const _add = Symbol.for("Review._add");
 const _seen = Symbol.for("Review._seen");
 
 /** A run of text from one or both of the versions which a review compares. */
 export interface ReviewSpan {
 	text: string;
+
+	/**
+	 * Where it starts in the text of the runs put together, leaving out those
+	 * which are gone. A run which is gone has the place where it would be.
+	 */
+	start: number;
 
 	/**
 	 * Whether the text is only in the later version, only in the earlier one,
@@ -1561,79 +1567,92 @@ export interface ReviewSpan {
 
 /**
  * The whole history of a document, replayed: any version of its text, and what
- * changed between any two, by whom. It is as of when it was made, and takes a
- * few hundred bytes for each edit, so let go of it when done.
+ * changed between any two, by whom. It is as of when it was made, plus what it
+ * has received since, and takes a few hundred bytes for each edit, so let go of
+ * it when done.
  *
  * Versions are as from `EditableState.version`. To look at the history edit by
  * edit, make one from each of the `messages` in turn.
  */
 export class Review {
-	/** Every edit, in an order in which each comes after all it had seen. */
+	/**
+	 * Every edit, in an order in which each comes after all it had seen. One
+	 * which is received late can go between others.
+	 */
 	messages: StateMessage[];
-	declare [_segments]: Segment[];
-	declare [_trimmed]: Map<string, number>;
-	declare [_version]: Map<string, number>;
+	declare [_log]: Log;
+	declare [_cursor]: Cursor;
 
 	constructor(log: Log) {
 		const {base, messages} = snapshotLog(log);
 		messages.length -= log.waiting.length;
-		this.messages = messages;
-		this[_trimmed] = new Map(log.trimmed);
-		this[_version] = new Map(log.version);
+		this.messages = [];
 
 		// All of it stays live, so every character says which edits it is from.
 		const all = createLog(log.id, base);
-		all.floor = this[_trimmed];
-		for (const head of log.trimmedHeads) {
+		all.trimmed = new Map(log.trimmed);
+		all.floor = all.trimmed;
+		all.version = new Map(log.trimmed);
+		all.trimmedHeads = log.trimmedHeads.slice();
+		all.floorHeads = all.trimmedHeads;
+		for (const head of all.trimmedHeads) {
 			all.heads.set(keyOf(head), head);
 		}
 
-		let cursor: Cursor = {index: 0, length: 0};
+		this[_log] = all;
+		this[_cursor] = {index: 0, length: 0};
 		for (const message of messages) {
-			const {id, parents, revert} = message;
-			const entry = createEntry(all, message);
-			const direct =
-				parents.length === all.heads.size &&
-				parents.every((parent) => all.heads.has(keyOf(parent)));
-			if (revert) {
-				link(all, entry, revert);
-			} else {
-				lift(
-					all.segments,
-					entry,
-					direct,
-					undefined,
-					direct ? cursor : undefined,
-				);
-			}
-
-			if (revert || !direct) {
-				cursor = {index: 0, length: 0};
-			}
-
-			all.entries.push(entry);
-			const own = all.sites.get(id[1]);
-			if (own) {
-				own.push(entry);
-			} else {
-				all.sites.set(id[1], [entry]);
-			}
-
-			for (const parent of parents) {
-				all.heads.delete(keyOf(parent));
-			}
-
-			all.heads.set(keyOf(id), id);
+			this[_add](message);
 		}
 
-		this[_segments] = all.segments;
+		for (const message of log.waiting) {
+			this.receive(message);
+		}
+	}
+
+	/** The latest version it has: that of the state, if nothing is missing. */
+	get version(): StateVersion {
+		return Object.fromEntries(this[_log].version);
+	}
+
+	/**
+	 * Takes in an edit made since, to keep a page up to date without replaying
+	 * the history: any message which the state sends or receives. As for a
+	 * state, they can come in any order and more than once, and one which
+	 * depends on an edit still to come waits for it.
+	 */
+	receive(message: StateMessage): void {
+		checkClock(message);
+		const log = this[_log];
+		if (hasEdit(log, message.id)) {
+			return;
+		}
+
+		log.waiting.push(message);
+		for (let progress = true; progress;) {
+			progress = false;
+			for (let i = 0; i < log.waiting.length; i++) {
+				const next = log.waiting[i];
+				if (hasEdit(log, next.id)) {
+					log.waiting.splice(i--, 1);
+				} else if (next.parents.every((parent) => hasEdit(log, parent))) {
+					log.waiting.splice(i--, 1);
+					if (isTrimmed(log, next)) {
+						throw new TrimmedError(next.id);
+					}
+
+					this[_add](next);
+					progress = true;
+				}
+			}
+		}
 	}
 
 	/** The text as of a version. */
 	read(version: StateVersion): string {
 		const seen = this[_seen](version);
 		let text = "";
-		for (const segment of this[_segments]) {
+		for (const segment of this[_log].segments) {
 			if (isVisibleIn(segment, seen)) {
 				text += segment.text;
 			}
@@ -1657,10 +1676,11 @@ export class Review {
 		to?: StateVersion,
 		{gone = false}: {gone?: boolean} = {},
 	): ReviewSpan[] {
-		const before = from ? this[_seen](from) : this[_trimmed];
-		const after = to ? this[_seen](to) : this[_version];
+		const before = from ? this[_seen](from) : this[_log].trimmed;
+		const after = to ? this[_seen](to) : this[_log].version;
 		const spans: ReviewSpan[] = [];
-		for (const segment of this[_segments]) {
+		let start = 0;
+		for (const segment of this[_log].segments) {
 			const was = isVisibleIn(segment, before);
 			const is = isVisibleIn(segment, after);
 			const id = segment.ins && segment.ins.id;
@@ -1704,15 +1724,64 @@ export class Review {
 			) {
 				last.text += segment.text;
 			} else {
-				spans.push({text: segment.text, change, id, by});
+				spans.push({text: segment.text, start, change, id, by});
+			}
+
+			if (change !== "gone") {
+				start += segment.text.length;
 			}
 		}
 
 		return spans;
 	}
 
+	[_add](message: StateMessage): void {
+		const log = this[_log];
+		const {id, parents, revert} = message;
+		const entry = createEntry(log, message);
+		const direct =
+			parents.length === log.heads.size &&
+			parents.every((parent) => log.heads.has(keyOf(parent)));
+		if (revert) {
+			link(log, entry, revert);
+		} else {
+			lift(
+				log.segments,
+				entry,
+				direct,
+				undefined,
+				direct ? this[_cursor] : undefined,
+			);
+		}
+
+		if (revert || !direct) {
+			this[_cursor] = {index: 0, length: 0};
+		}
+
+		let position = log.entries.length;
+		while (position && compareIds(log.entries[position - 1].id, id) > 0) {
+			position--;
+		}
+
+		log.entries.splice(position, 0, entry);
+		this.messages.splice(position, 0, message);
+		const own = log.sites.get(id[1]);
+		if (own) {
+			own.push(entry);
+		} else {
+			log.sites.set(id[1], [entry]);
+		}
+
+		for (const parent of parents) {
+			log.heads.delete(keyOf(parent));
+		}
+
+		log.heads.set(keyOf(id), id);
+		log.version.set(id[1], id[0]);
+	}
+
 	[_seen](version: StateVersion): Seen {
-		checkTrimmed(this[_trimmed], version);
+		checkTrimmed(this[_log].trimmed, version);
 		return new Map(Object.entries(version));
 	}
 }
