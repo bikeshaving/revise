@@ -1,7 +1,7 @@
 /**
  * Checks a history from the collaboration server, and says what it shows:
  *
- *     bun examples/server/verify.ts history.revise
+ *     bun examples/server/verify.ts history.edits
  *     bun examples/server/verify.ts http://localhost:3000/d/demo/
  *
  * Given a document's page, it downloads the history and checks that the server's key

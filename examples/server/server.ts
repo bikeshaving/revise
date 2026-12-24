@@ -145,7 +145,7 @@ const server = Bun.serve<Connection>({
 				return new Response(store.history(id), {
 					headers: {
 						"Content-Type": "application/octet-stream",
-						"Content-Disposition": `attachment; filename="${id}.revise"`,
+						"Content-Disposition": `attachment; filename="${id}.edits"`,
 					},
 				});
 			case "key":

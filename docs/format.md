@@ -16,6 +16,9 @@ connection, or from a file that is only appended to. Each connection starts
 a new stream in each direction. Messages that may arrive in any order, or
 may be lost, should each be sent as a stream of their own.
 
+A document's history saved as a file is one stream, and the file's name ends
+in `.edits`: the history of `essay.md` is `essay.md.edits`.
+
 ## Primitives
 
 - **uint**: LEB128. Seven bits a byte, low bits first; the high bit of a
