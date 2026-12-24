@@ -121,7 +121,9 @@ strings.
 - `normalize(): Edit` — Normalize the edit (remove no-ops).
 - `operations(): Array<Operation>` — Get the list of retain/insert/delete operations.
 - `hasChangesBetween(start, end): boolean`
-- `Edit.diff(text1, text2, hint?): Edit` — Compute an edit from two strings.
+- `Edit.diff(text1, text2, hint?): Edit` — Compute the smallest edit
+  between two strings, by lines and then by words. With a hint, which is where
+  the selection was, the edit replaces a single range, as typing and pasting do.
 - `Edit.builder(value): EditBuilder` — Create a builder for constructing edits operation-by-operation.
 
 **`EditBuilder`** — Fluent builder for constructing edits:

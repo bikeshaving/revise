@@ -1,3 +1,4 @@
+import {matchText} from "./internal/diff.js";
 import {
 	consolidate,
 	detach,
@@ -179,35 +180,64 @@ export class Edit {
 	 * Given two strings, this method finds an edit which can be applied to the
 	 * first string to result in the second.
 	 *
-	 * @param startHint - An optional hint can be provided to disambiguate edits
-	 * which cannot be inferred by comparing the text alone. For example,
-	 * inserting "a" into the string "aaaa" to make it "aaaaa" could be an
-	 * insertion at any index in the string. This value should be the smaller of
-	 * the start indices of the selection from before and after the edit.
+	 * Without a hint, it is the smallest edit by lines and then by words, so
+	 * that text which stayed the same between two changes is left alone.
+	 *
+	 * @param startHint - Where the change was made, for one change in one place,
+	 * such as typing or pasting. The edit then replaces a single range, even if
+	 * some of the new text is the same as what it replaced. The hint also
+	 * disambiguates edits which cannot be inferred by comparing the text alone.
+	 * For example, inserting "a" into the string "aaaa" to make it "aaaaa" could
+	 * be an insertion at any index in the string. This value should be the
+	 * smaller of the start indices of the selection from before and after the
+	 * edit.
 	 */
 	static diff(text1: string, text2: string, startHint?: number): Edit {
-		let prefix = commonPrefixLength(text1, text2);
-		let suffix = commonSuffixLength(text1, text2);
-
-		// prefix and suffix overlap when edits are in runs of the same character.
-		if (prefix + suffix > Math.min(text1.length, text2.length)) {
-			if (startHint != null && startHint >= 0) {
-				prefix = Math.min(prefix, startHint);
-				if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
-					prefix--;
-				}
-			}
-
-			// Recalculate suffix for the sliced strings
-			suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
-		}
-
-		return Edit.builder(text1)
+		const [prefix, suffix] = commonLengths(text1, text2, startHint);
+		const end1 = text1.length - suffix;
+		const end2 = text2.length - suffix;
+		const single = Edit.builder(text1)
 			.retain(prefix)
-			.insert(text2.slice(prefix, text2.length - suffix))
-			.delete(text1.length - prefix - suffix)
+			.insert(text2.slice(prefix, end2))
+			.delete(end1 - prefix)
 			.retain(suffix)
 			.build();
+		if (startHint !== undefined || prefix === end1 || prefix === end2) {
+			return single;
+		}
+
+		// Only the lines which hold the changes need comparing.
+		const start = prefix && text1.lastIndexOf("\n", prefix - 1) + 1;
+		const newline = text1.indexOf("\n", end1);
+		const rest = newline === -1 ? 0 : text1.length - newline - 1;
+		const lines1 = text1.slice(start, text1.length - rest);
+		const lines2 = text2.slice(start, text2.length - rest);
+		const builder = Edit.builder(text1).retain(start);
+		let changed = 0;
+		let index1 = 0;
+		let index2 = 0;
+		for (const [start1, start2, length] of [
+			...matchText(lines1, lines2),
+			[lines1.length, lines2.length, 0],
+		]) {
+			// A word can have changed in part.
+			const deleted = lines1.slice(index1, start1);
+			const inserted = lines2.slice(index2, start2);
+			const [prefix, suffix] = commonLengths(deleted, inserted);
+			builder
+				.retain(prefix)
+				.insert(inserted.slice(prefix, inserted.length - suffix))
+				.delete(deleted.length - prefix - suffix)
+				.retain(suffix + length);
+			changed += deleted.length + inserted.length - 2 * (prefix + suffix);
+			index1 = start1 + length;
+			index2 = start2 + length;
+		}
+
+		// Matching the most words can keep fewer characters than one replacement.
+		return changed < end1 + end2 - 2 * prefix
+			? builder.retain(rest).build()
+			: single;
 	}
 
 	/**
@@ -570,6 +600,34 @@ function isHighSurrogate(code: number): boolean {
 
 function isLowSurrogate(code: number): boolean {
 	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * How much two strings have in common at the start and at the end, without
+ * the two overlapping.
+ */
+function commonLengths(
+	text1: string,
+	text2: string,
+	startHint?: number,
+): [prefix: number, suffix: number] {
+	let prefix = commonPrefixLength(text1, text2);
+	let suffix = commonSuffixLength(text1, text2);
+
+	// prefix and suffix overlap when edits are in runs of the same character.
+	if (prefix + suffix > Math.min(text1.length, text2.length)) {
+		if (startHint != null && startHint >= 0) {
+			prefix = Math.min(prefix, startHint);
+			if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
+				prefix--;
+			}
+		}
+
+		// Recalculate suffix for the sliced strings
+		suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
+	}
+
+	return [prefix, suffix];
 }
 
 /**

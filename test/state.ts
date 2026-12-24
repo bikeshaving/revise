@@ -1703,4 +1703,41 @@ collabTest("a review of a long history, trimmed or packed", () => {
 	Assert.is(rest.compare().map((span) => span.text).join(""), a.value);
 });
 
+collabTest(
+	"setValue leaves alone what someone types between its changes",
+	() => {
+		const value = "import a\n\nreturn 1;\n\nexport one;\n";
+		const toBob: StateMessage[] = [];
+		const toAda: StateMessage[] = [];
+		const ada = new EditableState({
+			value,
+			id: "ada",
+			send: (m) => toBob.push(m),
+		});
+		const bob = new EditableState({
+			snapshot: ada.snapshot(),
+			id: "bob",
+			send: (m) => toAda.push(m),
+		});
+		const caret = value.indexOf(";");
+		bob.applyEdit(Edit.builder(value).retain(caret).insert("23").build());
+		bob.select({start: caret + 2, end: caret + 2, direction: "none"});
+		ada.setValue("import b\n\nreturn 1;\n\nexport two;\n");
+		toBob.forEach((message) => bob.receive(message));
+		toAda.forEach((message) => ada.receive(message));
+
+		Assert.is(bob.value, "import b\n\nreturn 123;\n\nexport two;\n");
+		Assert.is(ada.value, bob.value);
+		Assert.equal(bob.selection, {
+			start: caret + 2,
+			end: caret + 2,
+			direction: "none",
+		});
+		const byAda = bob.review().compare()
+			.filter((span) => span.change === "insert" && span.id![1] === "ada")
+			.map((span) => span.text);
+		Assert.equal(byAda, ["b", "two"]);
+	},
+);
+
 collabTest.run();

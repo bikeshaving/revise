@@ -94,7 +94,9 @@ import {Edit} from "@b9g/revise/edit.js";
 
 ### Static Methods
 
-- **`Edit.diff(text1, text2, hint?): Edit`** — Compute an edit that transforms `text1` into `text2`. The optional `hint` parameter is an index to improve diff performance.
+- **`Edit.diff(text1, text2, hint?): Edit`** — Compute an edit that transforms `text1` into `text2`. It is the smallest edit by lines and then by words, so text which stayed the same between two changes is left alone, along with any carets in it and who wrote it.
+
+  Give a `hint` for one change in one place, such as typing or pasting: the smaller of where the selection started before and after it. The edit then replaces a single range, even if some of the new text is the same as the old, and the hint settles which of several equal characters was typed. `<content-area>` does this for you.
 
 - **`Edit.builder(value?): EditBuilder`** — Create a builder for constructing edits operation-by-operation.
 
@@ -152,7 +154,7 @@ All are optional. Those for working with other copies are under [Collaboration](
 
 - **`applyEdit(edit, options?): void`** — Apply an edit, updating value, keyer, history, and selection. Options can be a source string or `{source?, history?, join?}`. With `history: false`, undo does not take the edit back. With `join: true`, undo takes it back along with the last step, even after a checkpoint or someone else's edit.
 
-- **`setValue(newValue, options?): void`** — Set a new value by computing a diff against the current value.
+- **`setValue(newValue, options?): void`** — Set a new value. The edit is `Edit.diff()` of the current value and the new one, without a hint, so what stayed the same is left alone.
 
 - **`undo(): Edit | null`** — Undo the last edit group. Returns the change it made, or `null` if there was nothing to undo.
 
