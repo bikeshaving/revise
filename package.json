@@ -1,0 +1,61 @@
+{
+  "name": "@b9g/revise",
+  "version": "0.2.0-beta.5",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bikeshaving/revise.git"
+  },
+  "type": "module",
+  "types": "contentarea.d.ts",
+  "main": "contentarea.cjs",
+  "module": "contentarea.js",
+  "exports": {
+    "./edit.js": {
+      "types": "./edit.d.ts",
+      "import": "./edit.js",
+      "require": "./edit.cjs"
+    },
+    "./contentarea.js": {
+      "types": "./contentarea.d.ts",
+      "import": "./contentarea.js",
+      "require": "./contentarea.cjs"
+    },
+    "./state.js": {
+      "types": "./state.d.ts",
+      "import": "./state.js",
+      "require": "./state.cjs"
+    },
+    "./format.js": {
+      "types": "./format.d.ts",
+      "import": "./format.js",
+      "require": "./format.cjs"
+    },
+    ".": {
+      "types": "./contentarea.d.ts",
+      "import": "./contentarea.js",
+      "require": "./contentarea.cjs"
+    },
+    "./contentarea": {
+      "types": "./contentarea.d.ts",
+      "import": "./contentarea.js",
+      "require": "./contentarea.cjs"
+    },
+    "./edit": {
+      "types": "./edit.d.ts",
+      "import": "./edit.js",
+      "require": "./edit.cjs"
+    },
+    "./state": {
+      "types": "./state.d.ts",
+      "import": "./state.js",
+      "require": "./state.cjs"
+    },
+    "./package.json": "./package.json",
+    "./format": {
+      "types": "./format.d.ts",
+      "import": "./format.js",
+      "require": "./format.cjs"
+    }
+  }
+}
