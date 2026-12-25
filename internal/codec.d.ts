@@ -69,6 +69,12 @@ export declare class MessageEncoder {
     [_started]: boolean;
     constructor();
     /**
+     * The bytes a file starts with, such as `essay.md.edits`: a signature which
+     * tells what it is, and the version. Call it before anything else, and only
+     * for a file. Throws if the stream has started.
+     */
+    encodeHeader(): Uint8Array;
+    /**
      * The bytes for the given messages, which follow those of the calls before.
      * If a message cannot be encoded, this throws, and the stream stays as it
      * was before the call.
@@ -99,7 +105,8 @@ export interface MessageDecoderOptions {
 }
 /**
  * Decodes a stream, in pieces of any size: an item split between pieces is
- * kept until the rest arrives. Use one decoder for each stream.
+ * kept until the rest arrives. Use one decoder for each stream. The stream
+ * may be from a file, with the signature a file starts with.
  */
 export declare class MessageDecoder {
     [_context]: Context;

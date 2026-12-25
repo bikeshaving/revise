@@ -6,7 +6,7 @@ import {
   MessageEncoder,
   decodeMessages,
   encodeMessages
-} from "./_chunks/chunk-IK772RF6.js";
+} from "./_chunks/chunk-VFXKMGNF.js";
 import "./_chunks/chunk-OPWXX2U5.js";
 
 // src/internal/provenance.ts

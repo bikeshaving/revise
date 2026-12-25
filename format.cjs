@@ -58,6 +58,18 @@ function checkPresence(presence) {
 
 // src/internal/codec.ts
 var FORMAT_VERSION = 1;
+var SIGNATURE = Uint8Array.of(
+  237,
+  69,
+  68,
+  73,
+  84,
+  83,
+  13,
+  10,
+  0,
+  10
+);
 var FormatError = class extends Error {
   constructor(message) {
     super(message);
@@ -759,6 +771,18 @@ var MessageEncoder = class {
     this[_started] = false;
   }
   /**
+   * The bytes a file starts with, such as `essay.md.edits`: a signature which
+   * tells what it is, and the version. Call it before anything else, and only
+   * for a file. Throws if the stream has started.
+   */
+  encodeHeader() {
+    if (this[_started]) {
+      throw new Error("The header must come first");
+    }
+    this[_started] = true;
+    return Uint8Array.of(...SIGNATURE, FORMAT_VERSION);
+  }
+  /**
    * The bytes for the given messages, which follow those of the calls before.
    * If a message cannot be encoded, this throws, and the stream stays as it
    * was before the call.
@@ -839,6 +863,20 @@ var MessageDecoder = class {
     }
     const r = new Reader(input);
     const messages = [];
+    if (!this[_started] && input[0] === SIGNATURE[0]) {
+      const length = Math.min(input.length, SIGNATURE.length);
+      for (let i = 0; i < length; i++) {
+        if (input[i] !== SIGNATURE[i]) {
+          this[_failed] = true;
+          throw new FormatError("Damaged signature");
+        }
+      }
+      if (input.length <= SIGNATURE.length) {
+        this[_pending] = input.slice();
+        return [];
+      }
+      r.at = SIGNATURE.length;
+    }
     if (!this[_started] && !r.done) {
       const version = r.byte();
       if (version !== FORMAT_VERSION) {
@@ -889,7 +927,7 @@ function decodeMessages(bytes) {
 
 // src/internal/provenance.ts
 var ALGORITHM = { name: "ECDSA", namedCurve: "P-256" };
-var SIGNATURE = { name: "ECDSA", hash: "SHA-256" };
+var SIGNATURE2 = { name: "ECDSA", hash: "SHA-256" };
 var HISTORY = "revise/history/1";
 var CHECKPOINT2 = "revise/checkpoint/1";
 var _count2 = /* @__PURE__ */ Symbol.for("HistoryChain._count");
@@ -954,7 +992,7 @@ async function verifySignature(checkpoint) {
       ["verify"]
     );
     return await crypto.subtle.verify(
-      SIGNATURE,
+      SIGNATURE2,
       key,
       checkpoint.signature.slice(),
       signed(checkpoint)
@@ -1011,7 +1049,7 @@ var HistoryChain = class {
     const unsigned = { document, count, time, hash };
     const [key, signature] = await Promise.all([
       crypto.subtle.exportKey("raw", keys.publicKey),
-      crypto.subtle.sign(SIGNATURE, keys.privateKey, signed(unsigned))
+      crypto.subtle.sign(SIGNATURE2, keys.privateKey, signed(unsigned))
     ]);
     return {
       ...unsigned,
