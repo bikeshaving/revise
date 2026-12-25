@@ -219,6 +219,10 @@ test("nothing anyone saw is lost when the server is killed", async () => {
 		}
 		await pause(1500);
 		const bytes = await (await fetch(base + "history")).arrayBuffer();
+		// The download is a file, with its signature.
+		expect(Buffer.from(bytes).toString("latin1", 0, 11)).toBe(
+			"\xedEDITS\r\n\0\n\x01",
+		);
 		const {messages, covered} = await verifyHistory(new Uint8Array(bytes));
 		expect(covered).toBe(messages.length);
 		const kept = messages.map(({id}) => id.join("@"));

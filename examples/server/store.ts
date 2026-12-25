@@ -266,7 +266,7 @@ export class Store {
 	}
 
 	/**
-	 * A document's whole history as one stream, with its checkpoints, each
+	 * A document's whole history as a file, with its checkpoints, each
 	 * right after the edits it covers.
 	 */
 	async *history(document: string): AsyncGenerator<Uint8Array> {
@@ -274,8 +274,8 @@ export class Store {
 			WHERE ${Checkpoints.cols.document} = ${document}
 			ORDER BY ${Checkpoints.cols.count}
 		`;
-		const encoder = new MessageEncoder();
-		// The first bytes are the version, even of a history with no edits.
+		const encoder = new MessageEncoder({file: true});
+		// The signature and version, even of a history with no edits.
 		yield encoder.encode([]);
 		for await (const edits of this.editsAfter(document, 0)) {
 			for (const {position, message} of edits) {

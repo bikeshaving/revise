@@ -399,6 +399,10 @@ socket.onmessage = (event) => {
   it cannot go on.
 - `encodeMessages(messages)` and `decodeMessages(bytes)` — A whole stream at
   once.
+- `new MessageEncoder({file: true})` and `encodeMessages(messages, {file:
+  true})` — For a history saved as a file, such as `essay.md.edits`. The
+  stream starts with a signature which tells what the file is and shows
+  some kinds of damage. Decoders read streams with or without it.
 - `encoder.encodeCheckpoint(checkpoint)` writes a checkpoint into a stream,
   and `new MessageDecoder({onCheckpoint})` calls `onCheckpoint(checkpoint,
   messagesBefore)` for each one it reads. Readers without it skip them.
@@ -427,13 +431,16 @@ ruling it out.
 import {
   generateCheckpointKeys,
   HistoryChain,
+  MessageEncoder,
   verifyHistory,
 } from "@b9g/revise/format.js";
 
 // On the server: chain each message as the history keeps it.
 const keys = await generateCheckpointKeys();
 const chain = new HistoryChain(documentId);
+const encoder = new MessageEncoder({file: true});
 chain.add(message);
+file.write(encoder.encode(message));
 const checkpoint = await chain.checkpoint(Date.now(), keys);
 file.write(encoder.encodeCheckpoint(checkpoint));
 

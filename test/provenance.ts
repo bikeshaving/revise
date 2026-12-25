@@ -111,7 +111,7 @@ test("a history kept as a stream checks out", async () => {
 	const keys = await generateCheckpointKeys();
 	const messages = typing("hello, world");
 	const chain = new HistoryChain("doc");
-	const encoder = new MessageEncoder();
+	const encoder = new MessageEncoder({file: true});
 	const parts: Uint8Array[] = [];
 	parts.push(encoder.encode(messages.slice(0, 5)));
 	chain.add(messages.slice(0, 5));

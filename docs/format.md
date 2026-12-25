@@ -16,8 +16,31 @@ connection, or from a file that is only appended to. Each connection starts
 a new stream in each direction. Messages that may arrive in any order, or
 may be lost, should each be sent as a stream of their own.
 
-A document's history saved as a file is one stream, and the file's name ends
-in `.edits`: the history of `essay.md` is `essay.md.edits`.
+## Files
+
+A document's history saved as a file is a signature followed by one stream.
+The file's name ends in `.edits`: the history of `essay.md` is
+`essay.md.edits`. The signature is these ten bytes:
+
+```
+ED 45 44 49 54 53 0D 0A 00 0A
+    E  D  I  T  S \r \n \0 \n
+```
+
+- `ED` followed by `E` is never valid UTF-8, so the file can't pass for text.
+  No version of the format will be `0xED`, so the first byte tells a file from
+  a bare stream.
+- The line endings show whether a tool has converted them, which damages the
+  file.
+- The zero byte makes Git treat the file as binary.
+
+The signature is written once, at the start of the file. It isn't part of the
+stream: it doesn't change the context, and checkpoints don't cover it.
+Connections, and messages stored one by one, don't use it.
+
+A reader of files must also accept a bare stream, which starts with its
+version. If the first byte is `0xED` and the rest of the signature doesn't
+match, the file is damaged, and the reader must reject it.
 
 ## Primitives
 

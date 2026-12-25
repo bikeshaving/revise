@@ -374,6 +374,57 @@ test("fixed encodings", () => {
 	}
 });
 
+const SIGNATURE = "ed 45 44 49 54 53 0d 0a 00 0a";
+
+test("a file is a signature, then the same stream", () => {
+	for (const [name, messages, bytes] of VECTORS) {
+		const file = encodeMessages(messages, {file: true});
+		Assert.is(hex(file), SIGNATURE + " " + bytes, name);
+		Assert.equal(decodeMessages(file).map(plain), messages.map(plain), name);
+
+		// Only the first call writes it, and it can be read in any pieces.
+		const encoder = new MessageEncoder({file: true});
+		const pieces = messages.map((message) => hex(encoder.encode(message)));
+		Assert.is(pieces.join(" "), hex(file), name);
+		for (const size of [1, 3, 10, 11]) {
+			const decoder = new MessageDecoder();
+			const back: StateMessage[] = [];
+			for (let at = 0; at < file.length; at += size) {
+				back.push(...decoder.decode(file.subarray(at, at + size)));
+			}
+
+			Assert.is(decoder.buffered, 0);
+			Assert.equal(back.map(plain), messages.map(plain), name);
+		}
+	}
+
+	Assert.equal(decodeMessages(encodeMessages([], {file: true})), []);
+});
+
+test("a damaged or partial signature is an error", () => {
+	const signature = unhex(SIGNATURE);
+	for (let i = 1; i <= signature.length; i++) {
+		Assert.throws(() => decodeMessages(signature.slice(0, i)), /Truncated/);
+	}
+
+	const file = encodeMessages(VECTORS[0][1], {file: true});
+	for (let i = 1; i < signature.length; i++) {
+		const damaged = file.slice();
+		damaged[i] ^= 0x20;
+		Assert.throws(() => decodeMessages(damaged), /Damaged signature/);
+	}
+
+	// As converting its line endings either way would leave it.
+	for (const [from, to] of [["0d 0a", "0a"], [" 0a", " 0d 0a"]]) {
+		const converted = unhex(hex(file).replaceAll(from, to));
+		Assert.throws(() => decodeMessages(converted), /Damaged signature/);
+	}
+
+	// Once only, and only at the start.
+	const twice = new Uint8Array([...signature, ...file]);
+	Assert.throws(() => decodeMessages(twice), isFormatError);
+});
+
 test("clocks are one more than the parents'", () => {
 	Assert.throws(() =>
 		encodeMessages({id: [5, "a"], parents: [], edit: [0, "", "x", 0]}));

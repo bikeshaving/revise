@@ -20,6 +20,25 @@ import type {EditId, StateMessage, StatePresence} from "./message.js";
 /** The version byte which starts every stream. */
 export const FORMAT_VERSION = 1;
 
+/**
+ * What a saved history starts with, before its stream: 0xED, then "EDITS",
+ * "\r\n", a zero byte and "\n". It is not valid UTF-8, 0xED is never a
+ * version, the line endings show whether a tool has converted them, and the
+ * zero byte has Git take the file for binary.
+ */
+const SIGNATURE = Uint8Array.of(
+	0xed,
+	0x45,
+	0x44,
+	0x49,
+	0x54,
+	0x53,
+	0x0d,
+	0x0a,
+	0x00,
+	0x0a,
+);
+
 /** Thrown for bytes which are not a valid stream. */
 export class FormatError extends Error {
 	constructor(message: string) {
@@ -30,6 +49,7 @@ export class FormatError extends Error {
 
 const _context = Symbol.for("MessageEncoder._context");
 const _started = Symbol.for("MessageEncoder._started");
+const _file = Symbol.for("MessageEncoder._file");
 const _pending = Symbol.for("MessageDecoder._pending");
 const _failed = Symbol.for("MessageDecoder._failed");
 const _count = Symbol.for("MessageDecoder._count");
@@ -983,6 +1003,23 @@ function readGeneral(
 	return message;
 }
 
+export interface MessageEncoderOptions {
+	/**
+	 * Whether the stream is a file, such as `essay.md.edits`, which starts with
+	 * a signature that tells what it is. Not for connections.
+	 */
+	file?: boolean;
+}
+
+/** Writes what comes before the first item of a stream. */
+function writeStart(w: Writer, file: boolean): void {
+	if (file) {
+		w.bytes(SIGNATURE);
+	}
+
+	w.byte(FORMAT_VERSION);
+}
+
 /**
  * Encodes messages as one stream, a call at a time: the bytes of each call
  * follow those of the calls before. Use one encoder for each stream, such as
@@ -991,10 +1028,12 @@ function readGeneral(
 export class MessageEncoder {
 	declare [_context]: Context;
 	declare [_started]: boolean;
+	declare [_file]: boolean;
 
-	constructor() {
+	constructor(options?: MessageEncoderOptions) {
 		this[_context] = new Context();
 		this[_started] = false;
+		this[_file] = !!options?.file;
 	}
 
 	/**
@@ -1008,7 +1047,7 @@ export class MessageEncoder {
 		const restore = context.save();
 		try {
 			if (!this[_started]) {
-				w.byte(FORMAT_VERSION);
+				writeStart(w, this[_file]);
 			}
 
 			for (const message of Symbol.iterator in messages
@@ -1032,7 +1071,7 @@ export class MessageEncoder {
 	encodeCheckpoint(checkpoint: Checkpoint): Uint8Array {
 		const w = new Writer();
 		if (!this[_started]) {
-			w.byte(FORMAT_VERSION);
+			writeStart(w, this[_file]);
 		}
 
 		writeCheckpoint(w, checkpoint);
@@ -1047,7 +1086,7 @@ export class MessageEncoder {
 	encodePresence(presence: StatePresence): Uint8Array {
 		const w = new Writer();
 		if (!this[_started]) {
-			w.byte(FORMAT_VERSION);
+			writeStart(w, this[_file]);
 		}
 
 		writePresence(w, this[_context], presence);
@@ -1072,7 +1111,8 @@ export interface MessageDecoderOptions {
 
 /**
  * Decodes a stream, in pieces of any size: an item split between pieces is
- * kept until the rest arrives. Use one decoder for each stream.
+ * kept until the rest arrives. Use one decoder for each stream. The stream
+ * may be from a file, with the signature a file starts with.
  */
 export class MessageDecoder {
 	declare [_context]: Context;
@@ -1117,6 +1157,24 @@ export class MessageDecoder {
 
 		const r = new Reader(input);
 		const messages: StateMessage[] = [];
+		if (!this[_started] && input[0] === SIGNATURE[0]) {
+			const length = Math.min(input.length, SIGNATURE.length);
+			for (let i = 0; i < length; i++) {
+				if (input[i] !== SIGNATURE[i]) {
+					this[_failed] = true;
+					throw new FormatError("Damaged signature");
+				}
+			}
+
+			if (input.length <= SIGNATURE.length) {
+				// The version is still to come.
+				this[_pending] = input.slice();
+				return [];
+			}
+
+			r.at = SIGNATURE.length;
+		}
+
 		if (!this[_started] && !r.done) {
 			const version = r.byte();
 			if (version !== FORMAT_VERSION) {
@@ -1163,8 +1221,9 @@ export class MessageDecoder {
 /** Encodes messages as a stream of their own. */
 export function encodeMessages(
 	messages: StateMessage | Iterable<StateMessage>,
+	options?: MessageEncoderOptions,
 ): Uint8Array {
-	return new MessageEncoder().encode(messages);
+	return new MessageEncoder(options).encode(messages);
 }
 
 /** Decodes a whole stream. */
