@@ -274,9 +274,8 @@ export class Store {
 			WHERE ${Checkpoints.cols.document} = ${document}
 			ORDER BY ${Checkpoints.cols.count}
 		`;
-		const encoder = new MessageEncoder({file: true});
-		// The signature and version, even of a history with no edits.
-		yield encoder.encode([]);
+		const encoder = new MessageEncoder();
+		yield encoder.encodeHeader();
 		for await (const edits of this.editsAfter(document, 0)) {
 			for (const {position, message} of edits) {
 				yield encoder.encode(message);

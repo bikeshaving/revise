@@ -408,7 +408,7 @@ Each message is encoded against the ones before it, so a stream must be read who
 
 - **`encodeMessages(messages): Uint8Array`** and **`decodeMessages(bytes): StateMessage[]`** — A whole stream at once.
 
-- **`new MessageEncoder({file: true})`** and **`encodeMessages(messages, {file: true})`** — For a history saved as a file, such as `essay.md.edits`. The stream starts with a signature which tells what the file is. Decoders read streams with or without it.
+- **`encoder.encodeHeader(): Uint8Array`** — The bytes to start a file with, such as `essay.md.edits`, before any messages. They hold a signature which tells what the file is. Decoders read streams with or without it.
 
 - **`encoder.encodePresence(presence)`** and **`new MessageDecoder({onPresence})`** — Presences, in the same stream.
 
@@ -429,7 +429,8 @@ import {
 // On the server, for each message as it is stored
 const keys = await generateCheckpointKeys();
 const chain = new HistoryChain(documentId);
-const encoder = new MessageEncoder({file: true});
+const encoder = new MessageEncoder();
+file.write(encoder.encodeHeader());
 chain.add(message);
 file.write(encoder.encode(message));
 

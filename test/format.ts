@@ -376,16 +376,20 @@ test("fixed encodings", () => {
 
 const SIGNATURE = "ed 45 44 49 54 53 0d 0a 00 0a";
 
+function encodeFile(messages: StateMessage[]): Uint8Array {
+	const encoder = new MessageEncoder();
+	return new Uint8Array([
+		...encoder.encodeHeader(),
+		...messages.flatMap((message) => [...encoder.encode(message)]),
+	]);
+}
+
 test("a file is a signature, then the same stream", () => {
 	for (const [name, messages, bytes] of VECTORS) {
-		const file = encodeMessages(messages, {file: true});
+		const file = encodeFile(messages);
 		Assert.is(hex(file), SIGNATURE + " " + bytes, name);
 		Assert.equal(decodeMessages(file).map(plain), messages.map(plain), name);
-
-		// Only the first call writes it, and it can be read in any pieces.
-		const encoder = new MessageEncoder({file: true});
-		const pieces = messages.map((message) => hex(encoder.encode(message)));
-		Assert.is(pieces.join(" "), hex(file), name);
+		// It can be read in any pieces.
 		for (const size of [1, 3, 10, 11]) {
 			const decoder = new MessageDecoder();
 			const back: StateMessage[] = [];
@@ -398,7 +402,16 @@ test("a file is a signature, then the same stream", () => {
 		}
 	}
 
-	Assert.equal(decodeMessages(encodeMessages([], {file: true})), []);
+	Assert.equal(decodeMessages(encodeFile([])), []);
+});
+
+test("a header comes first or not at all", () => {
+	const encoder = new MessageEncoder();
+	encoder.encode(VECTORS[0][1]);
+	Assert.throws(() => encoder.encodeHeader(), /must come first/);
+	const twice = new MessageEncoder();
+	twice.encodeHeader();
+	Assert.throws(() => twice.encodeHeader(), /must come first/);
 });
 
 test("a damaged or partial signature is an error", () => {
@@ -407,7 +420,7 @@ test("a damaged or partial signature is an error", () => {
 		Assert.throws(() => decodeMessages(signature.slice(0, i)), /Truncated/);
 	}
 
-	const file = encodeMessages(VECTORS[0][1], {file: true});
+	const file = encodeFile(VECTORS[0][1]);
 	for (let i = 1; i < signature.length; i++) {
 		const damaged = file.slice();
 		damaged[i] ^= 0x20;

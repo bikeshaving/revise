@@ -49,7 +49,6 @@ export class FormatError extends Error {
 
 const _context = Symbol.for("MessageEncoder._context");
 const _started = Symbol.for("MessageEncoder._started");
-const _file = Symbol.for("MessageEncoder._file");
 const _pending = Symbol.for("MessageDecoder._pending");
 const _failed = Symbol.for("MessageDecoder._failed");
 const _count = Symbol.for("MessageDecoder._count");
@@ -1003,23 +1002,6 @@ function readGeneral(
 	return message;
 }
 
-export interface MessageEncoderOptions {
-	/**
-	 * Whether the stream is a file, such as `essay.md.edits`, which starts with
-	 * a signature that tells what it is. Not for connections.
-	 */
-	file?: boolean;
-}
-
-/** Writes what comes before the first item of a stream. */
-function writeStart(w: Writer, file: boolean): void {
-	if (file) {
-		w.bytes(SIGNATURE);
-	}
-
-	w.byte(FORMAT_VERSION);
-}
-
 /**
  * Encodes messages as one stream, a call at a time: the bytes of each call
  * follow those of the calls before. Use one encoder for each stream, such as
@@ -1028,12 +1010,24 @@ function writeStart(w: Writer, file: boolean): void {
 export class MessageEncoder {
 	declare [_context]: Context;
 	declare [_started]: boolean;
-	declare [_file]: boolean;
 
-	constructor(options?: MessageEncoderOptions) {
+	constructor() {
 		this[_context] = new Context();
 		this[_started] = false;
-		this[_file] = !!options?.file;
+	}
+
+	/**
+	 * The bytes a file starts with, such as `essay.md.edits`: a signature which
+	 * tells what it is, and the version. Call it before anything else, and only
+	 * for a file. Throws if the stream has started.
+	 */
+	encodeHeader(): Uint8Array {
+		if (this[_started]) {
+			throw new Error("The header must come first");
+		}
+
+		this[_started] = true;
+		return Uint8Array.of(...SIGNATURE, FORMAT_VERSION);
 	}
 
 	/**
@@ -1047,7 +1041,7 @@ export class MessageEncoder {
 		const restore = context.save();
 		try {
 			if (!this[_started]) {
-				writeStart(w, this[_file]);
+				w.byte(FORMAT_VERSION);
 			}
 
 			for (const message of Symbol.iterator in messages
@@ -1071,7 +1065,7 @@ export class MessageEncoder {
 	encodeCheckpoint(checkpoint: Checkpoint): Uint8Array {
 		const w = new Writer();
 		if (!this[_started]) {
-			writeStart(w, this[_file]);
+			w.byte(FORMAT_VERSION);
 		}
 
 		writeCheckpoint(w, checkpoint);
@@ -1086,7 +1080,7 @@ export class MessageEncoder {
 	encodePresence(presence: StatePresence): Uint8Array {
 		const w = new Writer();
 		if (!this[_started]) {
-			writeStart(w, this[_file]);
+			w.byte(FORMAT_VERSION);
 		}
 
 		writePresence(w, this[_context], presence);
@@ -1221,9 +1215,8 @@ export class MessageDecoder {
 /** Encodes messages as a stream of their own. */
 export function encodeMessages(
 	messages: StateMessage | Iterable<StateMessage>,
-	options?: MessageEncoderOptions,
 ): Uint8Array {
-	return new MessageEncoder(options).encode(messages);
+	return new MessageEncoder().encode(messages);
 }
 
 /** Decodes a whole stream. */
