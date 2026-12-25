@@ -34,4 +34,47 @@ test.describe("Editable with unrecorded mutations", () => {
 		expect(result.area).toBe(result.state);
 		expect(result.dom).toBe("Ada Lovelace <ada@example.com>, ");
 	});
+
+	// The browser says that the selection changed only after these are done.
+	for (const [name, text, expected] of [
+		["another person's edit", ">> Ada\n", {start: 4, end: 6}],
+		["a render after one", "Ada\n", {start: 1, end: 3}],
+		["two edits", "> > Ada\n", {start: 5, end: 7}],
+	] as const) {
+		test(`a selection made just before ${name} is kept`, async ({page}) => {
+			const result = await page.evaluate(async (text) => {
+				const {state, refresh} = window as any;
+				const area = document.querySelector("content-area") as any;
+				const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
+				const other = new state.constructor({
+					id: "other",
+					snapshot: state.snapshot(),
+					send: (message: unknown) => state.receive(message),
+				});
+				area.querySelector("[contenteditable]").focus();
+				area.setSelectionRange(0, 0);
+				await wait();
+				other.setValue("Ada\n");
+				refresh();
+				await wait();
+
+				area.setSelectionRange(1, 3);
+				if (text.startsWith("> > ")) {
+					other.setValue(text.slice(2));
+					refresh();
+				}
+
+				other.setValue(text);
+				refresh();
+				await wait();
+				const {start, end} = area.getSelectionRange();
+				return {
+					value: area.value,
+					page: {start, end},
+					state: {start: state.selection.start, end: state.selection.end},
+				};
+			}, text);
+			expect(result).toEqual({value: text, page: expected, state: expected});
+		});
+	}
 });

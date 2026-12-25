@@ -61,10 +61,7 @@ import reviseContentAreaModule from "./clients/revise/contentarea.ts" with {
 import reviseEditModule from "./clients/revise/edit.ts" with {
 	assetBase: "/static/",
 };
-import reviseKeyerModule from "./clients/revise/keyer.ts" with {
-	assetBase: "/static/",
-};
-import reviseHistoryModule from "./clients/revise/history.ts" with {
+import reviseFormatModule from "./clients/revise/format.ts" with {
 	assetBase: "/static/",
 };
 import reviseStateModule from "./clients/revise/state.ts" with {
@@ -98,8 +95,7 @@ export const staticURLs: Record<string, string> = {
 	"@b9g/revise": reviseModule,
 	"@b9g/revise/contentarea.js": reviseContentAreaModule,
 	"@b9g/revise/edit.js": reviseEditModule,
-	"@b9g/revise/keyer.js": reviseKeyerModule,
-	"@b9g/revise/history.js": reviseHistoryModule,
+	"@b9g/revise/format.js": reviseFormatModule,
 	"@b9g/revise/state.js": reviseStateModule,
 	"@b9g/crankeditable": crankEditableModule,
 };

@@ -1,4 +1,4 @@
-import {createElement} from "@b9g/crank/crank.js";
+import {Copy, createElement} from "@b9g/crank/crank.js";
 import type {
 	Children,
 	Context,
@@ -9,7 +9,8 @@ import {
 	type ContentEvent,
 } from "@b9g/revise/contentarea.js";
 import type {SelectionRange} from "@b9g/revise/contentarea.js";
-import {EditableState} from "@b9g/revise/state.js";
+import {Edit} from "@b9g/revise/edit.js";
+import {EditableState, mapSelection} from "@b9g/revise/state.js";
 
 export type {SelectionRange};
 export {ContentAreaElement, EditableState};
@@ -21,6 +22,36 @@ export interface EditableProps {
 
 /** @deprecated Use `Editable` instead. */
 export type CrankEditableProps = EditableProps;
+
+/**
+ * How an edit came about, from the input type of the `beforeinput` event
+ * which caused it: "type" for typing and deleting, "paste", "drop", "cut",
+ * "compose" for an IME, "replace" for autocorrect and spelling
+ * suggestions, or the input type itself for anything else.
+ */
+export function sourceOfInput(inputType: string): string {
+	switch (inputType) {
+		case "insertFromPaste":
+		case "insertFromPasteAsQuotation":
+		case "insertFromYank":
+			return "paste";
+		case "insertFromDrop":
+		case "deleteByDrag":
+			return "drop";
+		case "deleteByCut":
+			return "cut";
+		case "insertCompositionText":
+		case "deleteCompositionText":
+		case "insertFromComposition":
+			return "compose";
+		case "insertReplacementText":
+			return "replace";
+	}
+
+	return inputType.startsWith("insert") || inputType.startsWith("delete")
+		? "type"
+		: inputType;
+}
 
 export function *Editable(this: Context<EditableProps>, {
 	state,
@@ -35,9 +66,21 @@ export function *Editable(this: Context<EditableProps>, {
 	let pendingSelection: SelectionRange | undefined;
 	let historySelection: SelectionRange | undefined;
 	let area: ContentAreaElement | undefined;
+	// The selection on the page as this last knew it, and the text it was in.
+	// The browser says that a selection has changed a moment after it has, and
+	// a render can come before then.
+	let known: SelectionRange | undefined;
+	let rendered = "";
+	// How the next edit comes about, from the beforeinput before it.
+	let input: string | undefined;
 	// connectedCallback calls validate() with source=null before this.after()
 	// can call el.source("render"). Skip that initial contentchange.
 	let initial = true;
+	// While an IME is composing, the page is left as it is, because
+	// any change to the text or the selection would cut the composition short.
+	// The state holds the edits of others until then. This is the state, and
+	// its value when the composition began.
+	let composition: {state: EditableState; value: string} | undefined;
 
 	const dispatchStateChange = () => {
 		this.dispatchEvent(new Event("statechange", {bubbles: true}));
@@ -64,9 +107,49 @@ export function *Editable(this: Context<EditableProps>, {
 		pendingSelection = target.getSelectionRange();
 
 		ev.preventDefault();
-		state.applyEdit(edit);
+		let applied = edit;
+		if (composition && composition.value !== state.value) {
+			// The program changed the value during the composition.
+			[applied] = edit.transform(Edit.diff(composition.value, state.value));
+		}
+
+		state.applyEdit(applied, input === undefined ? undefined : {source: input});
+		input = undefined;
+		if (composition) {
+			// The composition is over: this is what it wrote.
+			composition = undefined;
+			state.select(pendingSelection);
+			if (state.resume()) {
+				pendingSelection = state.selection;
+			}
+		}
+
 		lastEditSelection = pendingSelection;
 		dispatchStateChange();
+	});
+
+	this.addEventListener("compositionstart", () => {
+		if (!composition) {
+			composition = {state, value: state.value};
+			state.pause();
+		}
+	});
+	this.addEventListener("compositionend", () => {
+		// The area reports what was written a moment after this, unless nothing
+		// was, or another composition follows straight on.
+		setTimeout(() => setTimeout(() => {
+			if (composition && !area?.composing) {
+				const {state} = composition;
+				if (state.resume()) {
+					composition = undefined;
+					dispatchStateChange();
+				} else {
+					this.refresh(() => {
+						composition = undefined;
+					});
+				}
+			}
+		}));
 	});
 
 	const recordPendingMutations = () => {
@@ -80,9 +163,11 @@ export function *Editable(this: Context<EditableProps>, {
 	// beforeinput: intercept browser undo/redo
 	this.addEventListener("beforeinput", (ev: Event) => {
 		const {inputType} = ev as InputEvent;
+		input = sourceOfInput(inputType);
 		switch (inputType) {
 			case "historyUndo": {
 				ev.preventDefault();
+				input = undefined;
 				if (state.undo()) {
 					historySelection = lastEditSelection = state.selection;
 					dispatchStateChange();
@@ -91,6 +176,7 @@ export function *Editable(this: Context<EditableProps>, {
 			}
 			case "historyRedo": {
 				ev.preventDefault();
+				input = undefined;
 				if (state.redo()) {
 					historySelection = lastEditSelection = state.selection;
 					dispatchStateChange();
@@ -103,16 +189,17 @@ export function *Editable(this: Context<EditableProps>, {
 	// keydown: Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z, Ctrl+Y
 	this.addEventListener("keydown", (ev: Event) => {
 		const kev = ev as KeyboardEvent;
+		if (kev.isComposing) return;
 		const mod = kev.metaKey || kev.ctrlKey;
 		if (!mod) return;
 
 		let handled = false;
 		if (kev.key === "z" || kev.key === "Z") {
 			kev.preventDefault();
-			handled = kev.shiftKey ? state.redo() : state.undo();
+			handled = !!(kev.shiftKey ? state.redo() : state.undo());
 		} else if (kev.key === "y" && kev.ctrlKey && !kev.metaKey) {
 			kev.preventDefault();
-			handled = state.redo();
+			handled = !!state.redo();
 		}
 
 		if (handled) {
@@ -123,9 +210,14 @@ export function *Editable(this: Context<EditableProps>, {
 
 	// selectionchange: checkpoint when cursor moves without editing
 	const onselectionchange = () => {
-		if (!area) return;
+		if (!area || composition) return;
 
 		const sel = area.getSelectionRange();
+		known = liveSelectionRange(area);
+		if (known) {
+			state.select(sel);
+		}
+
 		if (
 			lastEditSelection &&
 			(lastEditSelection.start !== sel.start ||
@@ -139,13 +231,37 @@ export function *Editable(this: Context<EditableProps>, {
 	document.addEventListener("selectionchange", onselectionchange);
 	this.cleanup(() => {
 		document.removeEventListener("selectionchange", onselectionchange);
+		composition?.state.resume();
+		composition = undefined;
 	});
 
 	for ({state, children} of this) {
-		const selectionRange =
-			pendingSelection ??
-			historySelection ??
-			(area && liveSelectionRange(area));
+		if (composition) {
+			if (composition.state === state) {
+				yield createElement(Copy);
+				continue;
+			}
+
+			composition.state.resume();
+			composition = undefined;
+		}
+
+		// After a remote edit, the state has moved the selection with the text
+		// around it; the DOM still has it at the old index.
+		const live = area && liveSelectionRange(area);
+		let selectionRange = pendingSelection ?? historySelection ?? live;
+		let isHeard = true;
+		if (live && selectionRange === live && state.source === "remote") {
+			if (!isSameRange(live, known)) {
+				// The state has yet to hear of it, and there may be another render
+				// before it does.
+				isHeard = false;
+				selectionRange = mapSelection(live, Edit.diff(rendered, state.value));
+			} else if (state.selection) {
+				selectionRange = state.selection;
+			}
+		}
+
 		pendingSelection = undefined;
 		historySelection = undefined;
 
@@ -174,10 +290,23 @@ export function *Editable(this: Context<EditableProps>, {
 					}
 				}
 			}
+
+			known = isHeard ? liveSelectionRange(el) : undefined;
+			rendered = state.value;
 		});
 
 		yield createElement("content-area", null, children);
 	}
+}
+
+function isSameRange(
+	a: SelectionRange,
+	b: SelectionRange | undefined,
+): boolean {
+	return !!b &&
+		a.start === b.start &&
+		a.end === b.end &&
+		a.direction === b.direction;
 }
 
 function liveSelectionRange(

@@ -27,7 +27,10 @@ function *TodoEditable(this: Context) {
 					contenteditable="true"
 					spellcheck="false"
 					onkeydown={(ev: KeyboardEvent) => {
-						if (ev.shiftKey || ev.ctrlKey || ev.metaKey) return;
+						if (ev.isComposing || ev.shiftKey || ev.ctrlKey || ev.metaKey) {
+							return;
+						}
+
 						const area = (ev.currentTarget as HTMLElement)
 							.closest("content-area") as any;
 						const pos = area.selectionStart;
