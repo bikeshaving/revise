@@ -122,6 +122,24 @@ export default async function Home({url}: {url: string}) {
 						</p>
 					</content-area>
 				</div>
+				<a
+					href="https://github.com/bikeshaving/revise"
+					class=${css`
+						display: inline-block;
+						margin-top: 2rem;
+						padding: 0.5em 1.25em;
+						border: 1px solid var(--highlight-color);
+						border-radius: 4px;
+						color: var(--highlight-color);
+						font-weight: 600;
+						&:hover {
+							background: var(--code-bg);
+							text-decoration: none;
+						}
+					`}
+				>
+					${"★"} Star on GitHub
+				</a>
 			</header>
 
 			<main class=${css`
