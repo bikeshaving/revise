@@ -8,8 +8,10 @@ This guide wires Revise up by hand, with no framework, to show how the pieces fi
 ## Installation
 
 ```bash
-npm install @b9g/revise
+npm install @b9g/revise@next
 ```
+
+These guides describe 0.2, which is in beta. Its API may change from one beta to the next, so depend on an exact version.
 
 ## Register the Custom Element
 

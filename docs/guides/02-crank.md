@@ -8,8 +8,10 @@ Revise itself is framework-agnostic, and the [Getting Started](/guides/getting-s
 ## Installation
 
 ```bash
-npm install @b9g/crankeditable @b9g/crank @b9g/revise
+npm install @b9g/crankeditable@next @b9g/crank @b9g/revise@next
 ```
+
+These guides describe 0.2, which is in beta. Its API may change from one beta to the next, so depend on an exact version.
 
 `@b9g/crank` and `@b9g/revise` are peer dependencies. The package re-exports `EditableState` and `ContentAreaElement`, so one import is usually enough:
 

@@ -7,13 +7,17 @@ a keyed reconciler, and a state coordinator — so that any framework can build
 editing experiences without fighting the DOM.
 
 ```
-npm install @b9g/revise
+npm install @b9g/revise@next
 ```
 
 ## Status
 
-Early beta. The API is stabilizing but may still change. Recommended for
-developers who aren’t afraid of stepping through DOM code in a debugger.
+0.2 is in beta, and this describes it. Its API may change from one beta to
+the next, collaboration and the binary format most of all, so depend on an
+exact version. `npm install @b9g/revise` installs 0.1, which has
+[its own README](https://github.com/bikeshaving/revise/tree/v0.1.7#readme).
+Recommended for developers who aren’t afraid of stepping through DOM code in
+a debugger.
 
 ## Quick Start
 

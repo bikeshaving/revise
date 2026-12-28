@@ -6,7 +6,7 @@ contenteditable event wiring, undo/redo, selection preservation, and cursor
 scrolling so your component only needs to render lines from state.
 
 ```
-npm install @b9g/crankeditable @b9g/crank @b9g/revise
+npm install @b9g/crankeditable@next @b9g/crank @b9g/revise@next
 ```
 
 ## Usage
