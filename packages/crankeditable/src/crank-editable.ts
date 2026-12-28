@@ -86,6 +86,49 @@ export function *Editable(this: Context<EditableProps>, {
 		this.dispatchEvent(new Event("statechange", {bubbles: true}));
 	};
 
+	// What the state has thrown, such as from the app's own `send`. The page has
+	// to be brought up to date with the state before anyone hears of it.
+	const errors: unknown[] = [];
+	const attempt = <T>(run: () => T): T | undefined => {
+		try {
+			return run();
+		} catch (err) {
+			errors.push(err);
+			return undefined;
+		}
+	};
+
+	const reportErrors = () => {
+		for (const error of errors.splice(0)) {
+			const event = new CustomEvent("stateerror", {
+				bubbles: true,
+				cancelable: true,
+				detail: {error},
+			});
+			this.dispatchEvent(event);
+			if (!event.defaultPrevented) {
+				reportError(error);
+			}
+		}
+	};
+
+	/** Takes the edits held for a composition. Returns whether any changed it. */
+	const resume = (state: EditableState): boolean => {
+		const {value} = state;
+		attempt(() => state.resume());
+		return state.value !== value;
+	};
+
+	const stepHistory = (kind: "undo" | "redo") => {
+		const {value} = state;
+		if (attempt(() => state[kind]()) || state.value !== value) {
+			historySelection = lastEditSelection = state.selection;
+			dispatchStateChange();
+		}
+
+		reportErrors();
+	};
+
 	// contentchange: preventDefault, apply edit to state, notify parent
 	this.addEventListener("contentchange", (ev: ContentEvent) => {
 		const {edit, source} = ev.detail;
@@ -113,19 +156,24 @@ export function *Editable(this: Context<EditableProps>, {
 			[applied] = edit.transform(Edit.diff(composition.value, state.value));
 		}
 
-		state.applyEdit(applied, input === undefined ? undefined : {source: input});
+		attempt(() =>
+			state.applyEdit(
+				applied,
+				input === undefined ? undefined : {source: input},
+			));
 		input = undefined;
 		if (composition) {
 			// The composition is over: this is what it wrote.
 			composition = undefined;
 			state.select(pendingSelection);
-			if (state.resume()) {
+			if (resume(state)) {
 				pendingSelection = state.selection;
 			}
 		}
 
 		lastEditSelection = pendingSelection;
 		dispatchStateChange();
+		reportErrors();
 	});
 
 	this.addEventListener("compositionstart", () => {
@@ -140,7 +188,7 @@ export function *Editable(this: Context<EditableProps>, {
 		setTimeout(() => setTimeout(() => {
 			if (composition && !area?.composing) {
 				const {state} = composition;
-				if (state.resume()) {
+				if (resume(state)) {
 					composition = undefined;
 					dispatchStateChange();
 				} else {
@@ -148,6 +196,8 @@ export function *Editable(this: Context<EditableProps>, {
 						composition = undefined;
 					});
 				}
+
+				reportErrors();
 			}
 		}));
 	});
@@ -168,19 +218,13 @@ export function *Editable(this: Context<EditableProps>, {
 			case "historyUndo": {
 				ev.preventDefault();
 				input = undefined;
-				if (state.undo()) {
-					historySelection = lastEditSelection = state.selection;
-					dispatchStateChange();
-				}
+				stepHistory("undo");
 				break;
 			}
 			case "historyRedo": {
 				ev.preventDefault();
 				input = undefined;
-				if (state.redo()) {
-					historySelection = lastEditSelection = state.selection;
-					dispatchStateChange();
-				}
+				stepHistory("redo");
 				break;
 			}
 		}
@@ -193,18 +237,12 @@ export function *Editable(this: Context<EditableProps>, {
 		const mod = kev.metaKey || kev.ctrlKey;
 		if (!mod) return;
 
-		let handled = false;
 		if (kev.key === "z" || kev.key === "Z") {
 			kev.preventDefault();
-			handled = !!(kev.shiftKey ? state.redo() : state.undo());
+			stepHistory(kev.shiftKey ? "redo" : "undo");
 		} else if (kev.key === "y" && kev.ctrlKey && !kev.metaKey) {
 			kev.preventDefault();
-			handled = !!state.redo();
-		}
-
-		if (handled) {
-			historySelection = lastEditSelection = state.selection;
-			dispatchStateChange();
+			stepHistory("redo");
 		}
 	});
 
@@ -231,8 +269,11 @@ export function *Editable(this: Context<EditableProps>, {
 	document.addEventListener("selectionchange", onselectionchange);
 	this.cleanup(() => {
 		document.removeEventListener("selectionchange", onselectionchange);
-		composition?.state.resume();
-		composition = undefined;
+		if (composition) {
+			resume(composition.state);
+			composition = undefined;
+			setTimeout(reportErrors);
+		}
 	});
 
 	for ({state, children} of this) {
@@ -242,8 +283,10 @@ export function *Editable(this: Context<EditableProps>, {
 				continue;
 			}
 
-			composition.state.resume();
+			resume(composition.state);
 			composition = undefined;
+			// Not during the render: whoever hears of it may well render again.
+			setTimeout(reportErrors);
 		}
 
 		// After a remote edit, the state has moved the selection with the text
@@ -262,6 +305,9 @@ export function *Editable(this: Context<EditableProps>, {
 			}
 		}
 
+		// Follow what the user does here. Someone reading elsewhere in the
+		// document stays there when another person edits it.
+		const isOwn = !!(pendingSelection ?? historySelection);
 		pendingSelection = undefined;
 		historySelection = undefined;
 
@@ -281,7 +327,7 @@ export function *Editable(this: Context<EditableProps>, {
 
 				// Scroll cursor into view
 				const sel = document.getSelection();
-				if (sel && sel.focusNode) {
+				if (isOwn && sel && sel.focusNode) {
 					const focusEl = sel.focusNode.nodeType === Node.ELEMENT_NODE
 						? (sel.focusNode as Element)
 						: sel.focusNode.parentElement;

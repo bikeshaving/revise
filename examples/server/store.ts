@@ -26,6 +26,7 @@ import type {
 	StateSnapshot,
 	StateVersion,
 } from "../../src/state.ts";
+import {clockIn} from "./protocol.ts";
 
 const bytes = () => z.instanceof(Uint8Array).db.type("BLOB");
 
@@ -206,7 +207,7 @@ export class Store {
 	): Promise<StateMessage[]> {
 		const missed: StoredEdit[] = [];
 		for (const site in current) {
-			const clock = version[site] ?? 0;
+			const clock = clockIn(version, site);
 			if (clock < current[site]) {
 				const rows = await this.db.all(Edits)`
 					WHERE ${Edits.cols.document} = ${document}

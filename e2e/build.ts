@@ -19,6 +19,7 @@ const fixtures = [
 	"rerender",
 	"core",
 	"pending",
+	"shared",
 	"collab",
 ];
 

@@ -227,9 +227,9 @@ Copies which start from a `value` must all start from the same one.
 
 ### Edits
 
-- **`receive(message): Edit | null`** — Apply an edit from another copy. Returns the change it made to this one, or `null` if it made none. The selection stays with the text around it. Throws a [`TrimmedError`](#trimming) if the message needs edits which this copy has discarded.
+- **`receive(message): Edit | null`** — Apply an edit from another copy. Returns the change it made to this one, or `null` if it made none. The selection stays with the text around it. Throws a [`TrimmedError`](#trimming) if the message needs edits which this copy has discarded, and another error for a message no copy could have made, which it drops. A message can let in others which were waiting for it. If one of those can't go in, the rest still do before it throws.
 
-- **`pause(): void`** and **`resume(): Edit | null`** — Hold the edits received in between, so that the text stays as it is. Pause while `area.composing` is true. `Editable` does this for you.
+- **`pause(): void`** and **`resume(): Edit | null`** — Hold the edits received in between, so that the text stays as it is. Pause while `area.composing` is true. `Editable` does this for you. If any of them can't go in, `resume()` takes the rest and then throws.
 
 - **`version: StateVersion`** — Which edits this copy has, as the highest clock from each copy, such as `{alice: 12, bob: 9}`. After a disconnection, compare versions to find what the other side missed.
 
@@ -368,7 +368,7 @@ Here `base` is the text the document began with. Send reverts from the live stat
 
 A state keeps a log of edits, so that it can place edits which arrive late and undo old ones. The start of the log can go once every other copy has it and nobody's undo can reach it.
 
-- **`trim(versions?, reaches?): number`** — Discard what can go, and return how many edits that was. `versions` maps each other copy's id to a `version` it reported, and `reaches` lists the `reach` each reported with it. Every other copy must be accounted for, by a version or by an edit received from it, or nothing is discarded.
+- **`trim(versions?, reaches?): number`** — Discard what can go, and return how many edits that was. `versions` maps each other copy's id to a `version` it reported, and `reaches` lists the `reach` each reported with it. If a copy reported no reach, use the first edit received from it since, as its undo may reach that. Every other copy must be accounted for, by a version or by an edit received from it, or nothing is discarded. That includes the copies in the `version` of a snapshot this one started from, so `forget()` those which have left.
 
 - **`reach: EditId | undefined`** — The oldest edit which this copy's undo or redo can still take back. Without an `undoLimit`, that keeps most of the log.
 
@@ -442,7 +442,7 @@ file.write(encoder.encodeCheckpoint(checkpoint));
 const {messages, checkpoints, covered} = await verifyHistory(bytes);
 ```
 
-- **`HistoryChain`** — `add(messages)` appends to the history, `checkpoint(time, keys)` signs it as it stands, and `verify(checkpoint)` throws unless a checkpoint is signed and matches. `new HistoryChain(id, checkpoint)` carries on from an earlier checkpoint.
+- **`HistoryChain`** — `add(messages)` appends to the history, `checkpoint(time, keys)` signs it as it stands, never with an earlier time than the last, and `verify(checkpoint)` throws unless a checkpoint is signed and matches. `new HistoryChain(id, checkpoint)` carries on from an earlier checkpoint.
 
 - **`verifyHistory(bytes)`** — Read a stored history and check every checkpoint in it. `covered` is how many of the messages they cover. Each checkpoint carries the key which signed it; which keys to trust is up to you.
 

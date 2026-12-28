@@ -64,7 +64,9 @@ Each time the user edits, `Editable`:
 2. Calls `preventDefault()` on the `contentchange` event, which reverts the browser's DOM mutation.
 3. Applies the edit to your `EditableState`, with a `source` which says how it came about: `type`, `paste`, `drop`, `cut`, `compose` or `replace`.
 4. Dispatches `statechange`, so you re-render from `state.value`.
-5. After the render, restores the selection and scrolls the caret into view.
+5. After the render, restores the selection and scrolls the caret into view. A render for someone else's edit does not scroll.
+
+If the state throws along the way, such as from your own `send` function, `Editable` still finishes these steps, so the page and the state agree. Then it dispatches a `stateerror` event, with the error as `event.detail.error`. Call `preventDefault()` once you have dealt with it, or it is reported as an uncaught error.
 
 The DOM is never the source of truth. The browser tells you what the user tried to do, and your component decides what the document looks like afterwards.
 

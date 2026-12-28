@@ -1,6 +1,6 @@
 import {Edit} from "../edit.js";
 import {decodeMessages, encodeMessages} from "./codec.js";
-import {checkClock, compareIds, TrimmedError} from "./message.js";
+import {checkMessage, clockIn, compareIds, TrimmedError} from "./message.js";
 import type {
 	EditId,
 	StateMessage,
@@ -78,6 +78,9 @@ export class Entry implements Seen {
 	/** Whether the union string still records which characters are this edit's. */
 	live: boolean;
 
+	/** The length of its author's document after it, if it is known. */
+	length: number | undefined;
+
 	constructor(
 		id: EditId,
 		parents: EditId[] | null,
@@ -92,6 +95,7 @@ export class Entry implements Seen {
 		this.base = base;
 		this.applied = undefined!;
 		this.live = true;
+		this.length = edit ? lengthAfter(edit) : undefined;
 	}
 
 	get(site: string): number | undefined {
@@ -192,6 +196,16 @@ const MIN_HOLD = 32;
  * it lets go of the oldest.
  */
 const MAX_HOLD = 8;
+
+/** The length of a document after an edit. */
+function lengthAfter(parts: Array<string | number>): number {
+	let length = parts[parts.length - 1] as number;
+	for (let i = 1; i < parts.length; i += 3) {
+		length += (parts[i + 1] as string).length - (parts[i] as string).length;
+	}
+
+	return length;
+}
 
 function keyOf(id: EditId): string {
 	return id[0] + "@" + id[1];
@@ -852,6 +866,9 @@ export interface Log {
 	folded: Map<string, number>;
 	peers: Map<string, Peer>;
 
+	/** The copies which have left for good, which trimming does not wait for. */
+	forgotten: Set<string>;
+
 	/** The edits kept live for reverts to come, if there have been any. */
 	hold: Hold | null;
 }
@@ -880,6 +897,7 @@ export function createLog(id: string, value = ""): Log {
 		live: [],
 		folded: new Map(),
 		peers: new Map(),
+		forgotten: new Set(),
 		hold: null,
 	};
 }
@@ -939,6 +957,7 @@ export function addEdit(log: Log, edit: Edit): StateMessage {
 		parents: Array.from(log.heads.values()),
 		edit: edit.parts.slice(),
 	};
+	checkFits(log, message, log.length);
 	integrate(log, message);
 	return message;
 }
@@ -949,20 +968,45 @@ export function addEdit(log: Log, edit: Edit): StateMessage {
  * message was a duplicate, or it is waiting for an edit it depends on.
  *
  * `onStep` is called with each message which goes in, in order, and the change
- * it makes.
+ * it makes. If one of them cannot go in, the rest still do, and then this
+ * throws.
  */
 export function receiveMessage(
 	log: Log,
 	message: StateMessage,
 	onStep?: (message: StateMessage, change: Edit) => void,
 ): Edit | null {
-	checkClock(message);
+	let change: Edit | null = null;
+	admit(log, message, (next) => {
+		const step = integrate(log, next);
+		change = change ? change.compose(step) : step;
+		onStep?.(next, step);
+	}, () => log.length);
+	return change;
+}
+
+/**
+ * Calls `add` with a message, if it is new, once those it depends on are in
+ * the log, and with any waiting messages which it lets in. Each is checked
+ * first, before anything changes. One which cannot go in is dropped, and the
+ * error thrown once the rest are in: a TrimmedError before any other, because
+ * the copy has to start again.
+ *
+ * `length` gives the length of the document, if the log keeps it.
+ */
+function admit(
+	log: Log,
+	message: StateMessage,
+	add: (message: StateMessage) => void,
+	length?: () => number,
+): void {
+	checkMessage(message);
 	if (hasEdit(log, message.id)) {
-		return null;
+		return;
 	}
 
 	log.waiting.push(message);
-	let change: Edit | null = null;
+	let error: unknown;
 	for (let progress = true; progress;) {
 		progress = false;
 		for (let i = 0; i < log.waiting.length; i++) {
@@ -971,20 +1015,117 @@ export function receiveMessage(
 				log.waiting.splice(i--, 1);
 			} else if (next.parents.every((parent) => hasEdit(log, parent))) {
 				log.waiting.splice(i--, 1);
-				unpackFor(log, next.parents, next.revert);
-				if (isTrimmed(log, next)) {
-					throw new TrimmedError(next.id);
+				try {
+					unpackFor(log, next.parents, next.revert);
+					if (isTrimmed(log, next)) {
+						throw new TrimmedError(next.id);
+					}
+
+					checkFits(log, next, length?.());
+				} catch (err) {
+					error = worse(error, err);
+					continue;
 				}
 
-				const step = integrate(log, next);
-				change = change ? change.compose(step) : step;
-				onStep?.(next, step);
+				add(next);
 				progress = true;
 			}
 		}
 	}
 
-	return change;
+	if (error) {
+		throw error;
+	}
+}
+
+/** Which of two errors to throw: the first, but a TrimmedError before others. */
+export function worse(a: unknown, b: unknown): unknown {
+	return !a || (b instanceof TrimmedError && !(a instanceof TrimmedError))
+		? b
+		: a;
+}
+
+/** Whether the given parents are the latest edits: all of the log. */
+function areHeads(log: Log, parents: EditId[]): boolean {
+	return parents.length === log.heads.size &&
+		parents.every((parent) => log.heads.has(keyOf(parent)));
+}
+
+/**
+ * Throws unless a message fits the document its author had: an edit which is
+ * for a document of that length and deletes the text which was there, or a
+ * revert of edits its author had seen. Its parents must be in the log, and
+ * what it needs unpacked.
+ *
+ * `length` is the length of the document now, if it is known.
+ */
+function checkFits(log: Log, message: StateMessage, length?: number): void {
+	const {id, parents, edit, revert} = message;
+	const fail = (): never => {
+		throw new Error(
+			`Edit ${id[0]}@${id[1]} does not fit the document it was made for`,
+		);
+	};
+	if (revert) {
+		const seen = new Entry(id, null, null, seenOf(log, id, parents));
+		if (!revert.every(([clock, site]) => (seen.get(site) ?? 0) >= clock)) {
+			fail();
+		}
+
+		return;
+	}
+
+	const parts = edit!;
+	const expected = parts[parts.length - 1] as number;
+	const direct = length !== undefined && areHeads(log, parents);
+	const known = direct
+		? length
+		: parents.length === 1 ? entryOf(log, parents[0])?.length : undefined;
+	if (known !== undefined) {
+		if (known !== expected) {
+			fail();
+		} else if (parts.every((part, i) => i % 3 !== 1 || part === "")) {
+			// Typing, which deletes nothing, needs no more.
+			return;
+		}
+	}
+
+	const seen = new Entry(id, null, null, seenOf(log, id, parents));
+	if (!direct) {
+		enlivenUnseen(log, seen);
+	}
+
+	let start = 0;
+	let i = 0;
+	for (const segment of log.segments) {
+		if (!(direct ? isVisible(segment) : isVisibleIn(segment, seen))) {
+			continue;
+		}
+
+		const {text} = segment;
+		const end = start + text.length;
+		for (; i < parts.length - 1; i += 3) {
+			const at = parts[i] as number;
+			const deleted = parts[i + 1] as string;
+			const from = Math.max(at, start);
+			const to = Math.min(at + deleted.length, end);
+			if (
+				from < to &&
+				deleted.slice(from - at, to - at) !==
+					text.slice(from - start, to - start)
+			) {
+				fail();
+			} else if (at + deleted.length > end) {
+				break;
+			}
+		}
+
+		start = end;
+	}
+
+	if (start !== expected) {
+		fail();
+	}
 }
 
 /**
@@ -1077,7 +1218,7 @@ function checkTrimmed(
 	version: StateVersion,
 ): void {
 	for (const [site, clock] of trimmed) {
-		if ((version[site] ?? 0) < clock) {
+		if (clockIn(version, site) < clock) {
 			throw new TrimmedError([
 				clock,
 				site,
@@ -1090,7 +1231,7 @@ function checkTrimmed(
 export function messagesSince(log: Log, version: StateVersion): StateMessage[] {
 	checkTrimmed(log.trimmed, version);
 	const lacks = ([clock, site]: EditId): boolean =>
-		(version[site] ?? 0) < clock;
+		clockIn(version, site) < clock;
 
 	// Only the blocks from the first which holds an edit it lacks.
 	let first = log.packed.length;
@@ -1294,6 +1435,14 @@ export function trimLog(
 		}
 	}
 
+	// A copy known only from the snapshot this one joined from may have seen
+	// none of it.
+	for (const site of log.version.keys()) {
+		if (site !== log.id && !known.has(site) && !log.forgotten.has(site)) {
+			known.set(site, new Map());
+		}
+	}
+
 	for (const site in versions) {
 		if (site === log.id) {
 			continue;
@@ -1308,7 +1457,7 @@ export function trimLog(
 
 		// The report counts once this copy has every edit which the
 		// reporting one had made.
-		if ((report[site] ?? 0) <= (log.version.get(site) ?? 0)) {
+		if (clockIn(report, site) <= (log.version.get(site) ?? 0)) {
 			for (const other in report) {
 				if ((covered.get(other) ?? 0) < report[other]) {
 					covered.set(other, report[other]);
@@ -1477,14 +1626,7 @@ export function placeSelection(log: Log, {
 		log.peers.set(id, {seen, unseen, limit: Math.max(limit, 2 * unseen)});
 	}
 
-	if (isStale(log, seen)) {
-		const entries: Entry[] = [];
-		for (const [site, own] of log.sites) {
-			entries.push(...own.slice(indexAfter(own, seen.get(site) ?? 0)));
-		}
-
-		enliven(log, closure(entries));
-	}
+	enlivenUnseen(log, seen);
 
 	const {start, end, direction} = selection;
 	if (start === end) {
@@ -1622,30 +1764,7 @@ export class Review {
 	 * depends on an edit still to come waits for it.
 	 */
 	receive(message: StateMessage): void {
-		checkClock(message);
-		const log = this[_log];
-		if (hasEdit(log, message.id)) {
-			return;
-		}
-
-		log.waiting.push(message);
-		for (let progress = true; progress;) {
-			progress = false;
-			for (let i = 0; i < log.waiting.length; i++) {
-				const next = log.waiting[i];
-				if (hasEdit(log, next.id)) {
-					log.waiting.splice(i--, 1);
-				} else if (next.parents.every((parent) => hasEdit(log, parent))) {
-					log.waiting.splice(i--, 1);
-					if (isTrimmed(log, next)) {
-						throw new TrimmedError(next.id);
-					}
-
-					this[_add](next);
-					progress = true;
-				}
-			}
-		}
+		admit(this[_log], message, (next) => this[_add](next));
 	}
 
 	/** The text as of a version. */
@@ -1739,9 +1858,7 @@ export class Review {
 		const log = this[_log];
 		const {id, parents, revert} = message;
 		const entry = createEntry(log, message);
-		const direct =
-			parents.length === log.heads.size &&
-			parents.every((parent) => log.heads.has(keyOf(parent)));
+		const direct = areHeads(log, parents);
 		if (revert) {
 			link(log, entry, revert);
 		} else {
@@ -1818,6 +1935,7 @@ function causesOf(segment: Segment, before: Seen, after: Seen): EditId[] {
 export function forgetCopy(log: Log, id: string): void {
 	log.latest.delete(id);
 	log.peers.delete(id);
+	log.forgotten.add(id);
 }
 
 /**
@@ -1980,6 +2098,21 @@ function enliven(log: Log, entries: Set<Entry>): void {
 }
 
 /**
+ * Makes every edit live which an author with this `seen` had not seen, so that
+ * the union string has the document it had.
+ */
+function enlivenUnseen(log: Log, seen: Seen): void {
+	if (isStale(log, seen)) {
+		const entries: Entry[] = [];
+		for (const [site, own] of log.sites) {
+			entries.push(...own.slice(indexAfter(own, seen.get(site) ?? 0)));
+		}
+
+		enliven(log, closure(entries));
+	}
+}
+
+/**
  * The latest checkpoint at or before `k` from which every revert in the
  * log after it can be replayed: the edits whose being in effect it changes
  * come after it too.
@@ -2073,9 +2206,7 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 
 	// An edit whose parents are exactly this copy's heads has seen
 	// everything here, and its id is greater than all of them.
-	const direct =
-		parents.length === log.heads.size &&
-		parents.every((parent) => log.heads.has(keyOf(parent)));
+	const direct = areHeads(log, parents);
 
 	let position = log.entries.length;
 	while (position > 0 && compareIds(log.entries[position - 1].id, id) > 0) {
@@ -2090,6 +2221,7 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 	log.heads.set(keyOf(id), id);
 	log.version.set(id[1], id[0]);
 	log.latest.set(id[1], entry);
+	log.forgotten.delete(id[1]);
 	log.clock = Math.max(log.clock, id[0]);
 	let entries = log.sites.get(id[1]);
 	if (!entries) {
@@ -2158,10 +2290,9 @@ function integrate(log: Log, message: StateMessage, known?: Edit): Edit {
 	entry.applied = change.parts;
 	log.order.push(entry);
 	log.value = null;
-	for (let i = 1; i < change.parts.length; i += 3) {
-		log.length +=
-			(change.parts[i + 1] as string).length -
-			(change.parts[i] as string).length;
+	log.length = lengthAfter(change.parts);
+	if (direct) {
+		entry.length = log.length;
 	}
 
 	const {hold} = log;

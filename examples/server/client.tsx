@@ -451,6 +451,16 @@ function *Client(this: Context) {
 		}
 	};
 
+	/**
+	 * Starts again from a snapshot of every edit, which has what this client
+	 * needs and has not got.
+	 */
+	const startAgain = (): void => {
+		whole = true;
+		attempts = 0;
+		link.kill();
+	};
+
 	const reject = (ids: EditId[]): string => {
 		try {
 			return state!.revert(ids)
@@ -463,11 +473,9 @@ function *Client(this: Context) {
 				return "That change is from before this page was opened. Reconnect to reject it.";
 			}
 
-			// Start again from a snapshot of everything, then take it back.
+			// It is taken back once this client has it.
 			rejected = ids;
-			whole = true;
-			attempts = 0;
-			link.kill();
+			startAgain();
 			return "Rejected.";
 		}
 	};
@@ -510,10 +518,8 @@ function *Client(this: Context) {
 				}
 
 				// Someone came back with an edit from before the snapshot this
-				// client joined from. Start again from a snapshot of everything.
-				whole = true;
-				attempts = 0;
-				link.kill();
+				// client joined from.
+				startAgain();
 			}
 
 			return;
@@ -800,7 +806,18 @@ function *Client(this: Context) {
 					: state
 					? (
 						<div class="document">
-							<Editable state={state} onstatechange={() => this.refresh()}>
+							<Editable
+								state={state}
+								onstatechange={() => this.refresh()}
+								onstateerror={(ev: CustomEvent) => {
+									// As when it receives one, for an edit which came while an
+									// IME was composing.
+									if (ev.detail.error instanceof TrimmedError) {
+										ev.preventDefault();
+										startAgain();
+									}
+								}}
+							>
 								<div class="editable" contenteditable="true" spellcheck={false}>
 									{state.value}
 								</div>

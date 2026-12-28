@@ -1,3 +1,5 @@
+import {Edit} from "../edit.js";
+
 /**
  * Identifies an edit. Edits are ordered by clock, then by site. The clock is
  * a Lamport clock: an edit's clock is greater than that of every edit its
@@ -95,6 +97,11 @@ export class TrimmedError extends Error {
 	}
 }
 
+/** The clock which a version has for a site, or 0. Any string can be a site. */
+export function clockIn(version: StateVersion, site: string): number {
+	return Object.hasOwn(version, site) ? version[site] : 0;
+}
+
 export function compareIds(a: EditId, b: EditId): number {
 	return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }
@@ -115,6 +122,44 @@ export function checkClock({id: [clock], parents}: StateMessage): void {
 		throw new Error(
 			`Message has clock ${clock}, but its parents make it ${highest + 1}`,
 		);
+	}
+}
+
+function isId(id: unknown): id is EditId {
+	return Array.isArray(id) &&
+		id.length === 2 &&
+		Number.isSafeInteger(id[0]) &&
+		id[0] > 0 &&
+		typeof id[1] === "string";
+}
+
+/**
+ * Throws unless a message has the shape of one which a copy could have made.
+ * Whether it fits the document depends on the edits before it.
+ */
+export function checkMessage(message: StateMessage): void {
+	const {id, parents, edit, revert} = message;
+	if (
+		!isId(id) ||
+		!Array.isArray(parents) ||
+		!parents.every(isId) ||
+		!edit === !revert ||
+		// An edit can only revert those before it.
+		(revert &&
+			!(Array.isArray(revert) &&
+				revert.every((target) => isId(target) && target[0] < id[0])))
+	) {
+		throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+	}
+
+	checkClock(message);
+	if (edit) {
+		// Throws for parts which are not an edit's.
+		const {parts} = new Edit(edit);
+		if (!parts.every((part) =>
+			typeof part === "string" || Number.isSafeInteger(part))) {
+			throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+		}
 	}
 }
 

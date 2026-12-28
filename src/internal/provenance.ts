@@ -21,6 +21,7 @@ const HISTORY = "revise/history/1";
 const CHECKPOINT = "revise/checkpoint/1";
 
 const _count = Symbol.for("HistoryChain._count");
+const _time = Symbol.for("HistoryChain._time");
 const _pending = Symbol.for("HistoryChain._pending");
 const _last = Symbol.for("HistoryChain._last");
 const _advance = Symbol.for("HistoryChain._advance");
@@ -132,6 +133,9 @@ export async function verifySignature(
 export class HistoryChain {
 	readonly document: string;
 	declare [_count]: number;
+
+	/** The time of the last checkpoint. */
+	declare [_time]: number;
 	declare [_pending]: Uint8Array[];
 	declare [_last]: Promise<Uint8Array>;
 
@@ -146,6 +150,7 @@ export class HistoryChain {
 
 		this.document = document;
 		this[_count] = from ? from.count : 0;
+		this[_time] = from ? from.time : 0;
 		this[_pending] = [];
 		this[_last] = from
 			? Promise.resolve(from.hash.slice())
@@ -182,9 +187,13 @@ export class HistoryChain {
 	/**
 	 * Signs the history as it stands, at the given time by the server's
 	 * clock. Messages added while this runs belong to the next checkpoint.
+	 *
+	 * The times of a history never go back. If the clock has, the checkpoint
+	 * has the time of the one before it, until the clock catches up.
 	 */
 	async checkpoint(time: number, keys: CryptoKeyPair): Promise<Checkpoint> {
 		const {document, count} = this;
+		time = this[_time] = Math.max(time, this[_time]);
 		const hash = await this[_advance]();
 		const unsigned = {document, count, time, hash};
 		const [key, signature] = await Promise.all([
@@ -218,6 +227,8 @@ export class HistoryChain {
 		} else if (!(await verifySignature(checkpoint))) {
 			throw new Error(`Bad signature at ${checkpoint.count}`);
 		}
+
+		this[_time] = Math.max(this[_time], checkpoint.time);
 	}
 
 	/** Hashes what has been added since the last call. */

@@ -164,6 +164,35 @@ test("records from later versions do not break a checkpoint", async () => {
 	Assert.is(verified.covered, messages.length);
 });
 
+test("a clock which goes back does not spoil the history", async () => {
+	const keys = await generateCheckpointKeys();
+	const [a, b, c] = typing("ab");
+	const encoder = new MessageEncoder();
+	const chain = new HistoryChain("doc");
+	chain.add(a);
+	const first = await chain.checkpoint(2000, keys);
+	chain.add(b);
+	const second = await chain.checkpoint(1000, keys);
+	// Carried on from there, as after a restart.
+	const resumed = new HistoryChain("doc", second);
+	resumed.add(c);
+	const third = await resumed.checkpoint(1500, keys);
+	Assert.equal([first.time, second.time, third.time], [2000, 2000, 2000]);
+	const {covered, chain: checked} = await verifyHistory(
+		joined([
+			encoder.encode(a),
+			encoder.encodeCheckpoint(first),
+			encoder.encode(b),
+			encoder.encodeCheckpoint(second),
+			encoder.encode(c),
+			encoder.encodeCheckpoint(third),
+		]),
+	);
+	Assert.is(covered, 3);
+	Assert.is((await checked!.checkpoint(1, keys)).time, 2000);
+	Assert.is((await checked!.checkpoint(3000, keys)).time, 3000);
+});
+
 test("a chain carries on from a checkpoint", async () => {
 	const keys = await generateCheckpointKeys();
 	const messages = typing("hello");

@@ -63,18 +63,64 @@ export type ToClient =
 	/** What the server has integrated, in reply to a version. */
 	{type: "version"; version: StateVersion};
 
+/** The clock which a version has for a site, or 0. Any string can be a site. */
+export function clockIn(version: StateVersion, site: string): number {
+	return Object.hasOwn(version, site) ? version[site] : 0;
+}
+
+const isClock = (value: unknown): value is number =>
+	Number.isSafeInteger(value) && (value as number) >= 0;
+
+const isVersion = (value: unknown): value is StateVersion =>
+	typeof value === "object" &&
+	value !== null &&
+	!Array.isArray(value) &&
+	Object.values(value).every(isClock);
+
+const isReach = (value: unknown): value is EditId | undefined =>
+	value === undefined ||
+	(Array.isArray(value) &&
+		value.length === 2 &&
+		isClock(value[0]) &&
+		typeof value[1] === "string");
+
+/** Reads what a client sent. Throws unless it is as `ToServer` says. */
+export function readToServer(text: string): ToServer {
+	const data = JSON.parse(text);
+	if (data?.type === "hello") {
+		const {protocol, id, version, reach, whole} = data;
+		if (
+			typeof protocol === "number" &&
+			// A client of another protocol is told so, whatever else it sends.
+			(protocol !== PROTOCOL ||
+				((id === undefined || typeof id === "string") &&
+					(version === undefined || isVersion(version)) &&
+					isReach(reach) &&
+					(whole === undefined || typeof whole === "boolean")))
+		) {
+			return data;
+		}
+	} else if (
+		data?.type === "version" && isVersion(data.version) && isReach(data.reach)
+	) {
+		return data;
+	}
+
+	throw new TypeError("Bad message");
+}
+
 /** Whether a version includes the edit with the given id. */
 export function covers(version: StateVersion, [
 	clock,
 	site,
 ]: [number, string]): boolean {
-	return (version[site] ?? 0) >= clock;
+	return clockIn(version, site) >= clock;
 }
 
 /** Whether one version includes everything another does. */
 export function includes(version: StateVersion, other: StateVersion): boolean {
 	for (const site in other) {
-		if ((version[site] ?? 0) < other[site]) {
+		if (clockIn(version, site) < other[site]) {
 			return false;
 		}
 	}

@@ -36,6 +36,8 @@ import {repositorySource} from "../../scripts/repository-source.ts";
 import {MessageDecoder, MessageEncoder} from "../../src/format.ts";
 import {Document} from "./document.ts";
 import type {Connection} from "./document.ts";
+import {readToServer} from "./protocol.ts";
+import type {ToServer} from "./protocol.ts";
 import {Store} from "./store.ts";
 
 const DATA =
@@ -181,7 +183,17 @@ const server = Bun.serve<Connection>({
 		message(socket, data) {
 			const {document} = socket.data;
 			if (typeof data === "string") {
-				document.onMessage(socket, JSON.parse(data));
+				let message: ToServer;
+				try {
+					message = readToServer(data);
+				} catch (err) {
+					// Only the client which sent it goes.
+					console.error(err);
+					socket.close(1007, "Bad message");
+					return;
+				}
+
+				document.onMessage(socket, message);
 			} else if (socket.data.id != null) {
 				// Edits, which count only after the handshake.
 				try {

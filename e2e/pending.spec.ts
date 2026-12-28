@@ -43,7 +43,7 @@ test.describe("Editable with unrecorded mutations", () => {
 	] as const) {
 		test(`a selection made just before ${name} is kept`, async ({page}) => {
 			const result = await page.evaluate(async (text) => {
-				const {state, refresh} = window as any;
+				const {state, rerender} = window as any;
 				const area = document.querySelector("content-area") as any;
 				const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
 				const other = new state.constructor({
@@ -55,17 +55,17 @@ test.describe("Editable with unrecorded mutations", () => {
 				area.setSelectionRange(0, 0);
 				await wait();
 				other.setValue("Ada\n");
-				refresh();
+				rerender();
 				await wait();
 
 				area.setSelectionRange(1, 3);
 				if (text.startsWith("> > ")) {
 					other.setValue(text.slice(2));
-					refresh();
+					rerender();
 				}
 
 				other.setValue(text);
-				refresh();
+				rerender();
 				await wait();
 				const {start, end} = area.getSelectionRange();
 				return {

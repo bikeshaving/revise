@@ -289,6 +289,31 @@ test("damaged bytes throw a FormatError or decode to valid messages", () => {
 	}
 });
 
+test("a byte order mark is a character like any other", () => {
+	const mark = "\uFEFF";
+	const messages: StateMessage[] = [
+		{
+			id: [1, mark + "a"],
+			parents: [],
+			edit: [0, "", mark + "hi" + mark, 0],
+			author: mark,
+			source: mark + "type",
+		},
+		{id: [2, "b"], parents: [[1, mark + "a"]], edit: [0, mark, "", 4]},
+	];
+	roundTrip(messages);
+
+	// Edits are packed in this format, here and in snapshots.
+	const state = new EditableState();
+	state.setValue(mark);
+	for (let i = 1; i < 3000; i++) {
+		state.applyEdit(new Edit([i, "", "x", i]));
+	}
+
+	const {value} = new EditableState({id: "b", snapshot: state.snapshot()});
+	Assert.is(value, mark + "x".repeat(2999));
+});
+
 const isFormatError = (err: unknown) => err instanceof FormatError;
 
 test("a stream must start with the version", () => {

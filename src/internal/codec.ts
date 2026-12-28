@@ -367,7 +367,8 @@ class Reader {
 }
 
 const encoder = new TextEncoder();
-const strict = new TextDecoder("utf-8", {fatal: true});
+// A byte order mark is a character like any other.
+const strict = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 
 /** Encodes a string as WTF-8: UTF-8, with a lone surrogate as if a code point. */
 function wtf8(s: string): Uint8Array {

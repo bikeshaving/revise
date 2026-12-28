@@ -12,7 +12,9 @@ const state = new EditableState({value: "Ad\n"});
 (window as any).state = state;
 
 function *App(this: Context) {
-	(window as any).refresh = () => this.refresh();
+	// Not `refresh`: the bundle is a script, so that would replace the library's
+	// own function of that name.
+	(window as any).rerender = () => this.refresh();
 	for ({} of this) {
 		yield (
 			<Editable state={state} onstatechange={() => this.refresh()}>

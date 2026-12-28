@@ -17,6 +17,7 @@ import {
 	Review,
 	snapshotLog,
 	trimLog,
+	worse,
 } from "./internal/merge.js";
 import type {Log, ReviewSpan, StateSnapshot} from "./internal/merge.js";
 import {checkPresence, compareIds, TrimmedError} from "./internal/message.js";
@@ -51,6 +52,7 @@ const _announce = Symbol.for("EditableState._announce");
 const _place = Symbol.for("EditableState._place");
 const _follow = Symbol.for("EditableState._follow");
 const _movePeers = Symbol.for("EditableState._movePeers");
+const _followRemote = Symbol.for("EditableState._followRemote");
 
 export type {SelectionRange};
 export type {EditId, StateMessage, StatePresence, StateSnapshot, StateVersion};
@@ -585,7 +587,13 @@ export class EditableState {
 	 *
 	 * Throws a TrimmedError if the message needs edits which `trim()` has
 	 * discarded, as one from a copy which was forgotten too soon can. This copy
-	 * then has to start again from a snapshot which has them.
+	 * then has to start again from a snapshot which has them. Throws another
+	 * error for a message which no copy could have made. Such a message is
+	 * dropped, and changes nothing.
+	 *
+	 * A message can let in others which were waiting for it. If one of those
+	 * cannot go in, the rest still do, so when this throws, the value may have
+	 * changed all the same.
 	 *
 	 * The selection moves with the text around it, instead of jumping to the
 	 * remote change, and the history keeps its place.
@@ -596,28 +604,20 @@ export class EditableState {
 			return null;
 		}
 
-		const edit = receiveMessage(this[_log], message, ({id}, change) => {
-			this[_movePeers](change, id[1]);
-		});
-		if (!edit) {
-			return null;
+		let edit: Edit | null = null;
+		try {
+			receiveMessage(this[_log], message, ({id}, step) => {
+				edit = edit ? edit.compose(step) : step;
+				this[_movePeers](step, id[1]);
+			});
+		} finally {
+			// Whatever went in counts, even if something else could not.
+			if (edit) {
+				this[_followRemote](edit);
+			}
 		}
 
-		for (const presence of this[_early].values()) {
-			this[_place](presence);
-		}
-
-		// Local edits on either side of a remote edit are not grouped.
-		this[_foreign]++;
-		this[_generation]++;
-		this[_history].checkpoint();
-		this[_keyer].transform(edit);
-		if (this[_selection]) {
-			this[_selection] = mapSelection(this[_selection], edit);
-		}
-
-		this[_source] = "remote";
-		return caretAfter(edit) ? edit : null;
+		return edit && caretAfter(edit) ? edit : null;
 	}
 
 	/**
@@ -633,16 +633,28 @@ export class EditableState {
 	/**
 	 * Takes the messages held since `pause()`. Returns the change they made to
 	 * the value, or null if there was none.
+	 *
+	 * Throws what `receive()` throws for any of them, once it has taken the
+	 * rest, so when this throws, the value may have changed all the same.
 	 */
 	resume(): Edit | null {
 		const held = this[_held] ?? [];
 		this[_held] = null;
 		let change: Edit | null = null;
+		let error: unknown;
 		for (const message of held) {
-			const edit = this.receive(message);
-			if (edit) {
-				change = change ? change.compose(edit) : edit;
+			try {
+				const edit = this.receive(message);
+				if (edit) {
+					change = change ? change.compose(edit) : edit;
+				}
+			} catch (err) {
+				error = worse(error, err);
 			}
+		}
+
+		if (error) {
+			throw error;
 		}
 
 		return change;
@@ -903,7 +915,8 @@ export class EditableState {
 	 * which may be out of date. Every copy of the document must be accounted
 	 * for, including any which started from a snapshot, either there or by
 	 * having sent this one an edit. A copy with neither keeps everything from
-	 * being discarded. A copy which has never had company can trim with no
+	 * being discarded, so after starting from a snapshot, `forget()` those in
+	 * its `version` which have left. A copy which has never had company can trim with no
 	 * versions.
 	 *
 	 * An edit can go once each other copy is known to have integrated it: the
@@ -914,7 +927,9 @@ export class EditableState {
 	 *
 	 * `reaches` are the `reach` other copies reported with those versions.
 	 * Nothing from the oldest of them on, or from this copy's own, is
-	 * discarded. A copy with a revert on its way keeps it in its reach until
+	 * discarded. A copy may be able to revert an edit it made since its report:
+	 * if it reported no reach, count the first edit received from it since as
+	 * its reach until it reports again. A copy with a revert on its way keeps it in its reach until
 	 * the revert is in the version it reports.
 	 *
 	 * Returns the number of edits discarded.
@@ -999,6 +1014,24 @@ export class EditableState {
 		if (this[_shown]) {
 			this[_shown] = move(this.id, this[_shown]);
 		}
+	}
+
+	/** Follows a change which others have made. */
+	[_followRemote](edit: Edit): void {
+		for (const presence of this[_early].values()) {
+			this[_place](presence);
+		}
+
+		// Local edits on either side of a remote edit are not grouped.
+		this[_foreign]++;
+		this[_generation]++;
+		this[_history].checkpoint();
+		this[_keyer].transform(edit);
+		if (this[_selection]) {
+			this[_selection] = mapSelection(this[_selection], edit);
+		}
+
+		this[_source] = "remote";
 	}
 
 	/** Follows a revert which this copy has made. */

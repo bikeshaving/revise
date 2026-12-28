@@ -1834,4 +1834,84 @@ collabTest(
 	},
 );
 
+/** A message which no copy could have made. */
+const BAD: StateMessage = {id: [1, "z"], parents: [], edit: [99, "", "x", 99]};
+
+collabTest(
+	"what a message lets in counts even if some of it cannot go in",
+	() => {
+		const sent: StateMessage[] = [];
+		const a = new EditableState({
+			id: "a",
+			value: "abc",
+			send: (message) => sent.push(message),
+		});
+		const b = new EditableState({id: "b", value: "abc"});
+		a.applyEdit(new Edit([0, "", "XX\n", 3]));
+		b.select({start: 1, end: 1, direction: "none"});
+		const [first] = sent;
+		// These wait for it: one which cannot go in, between two which can.
+		b.receive({id: [2, "y"], parents: [first.id], edit: [6, "", "!", 6]});
+		b.receive({id: [2, "z"], parents: [first.id], edit: [9, "", "x", 9]});
+		b.receive({id: [2, "a"], parents: [first.id], edit: [6, "", "?", 6]});
+		Assert.throws(() => b.receive(first), /2@z does not fit/);
+		Assert.is(b.value, "XX\nabc!?");
+		Assert.is(b.source, "remote");
+		Assert.is(b.selection!.start, 4);
+		Assert.equal(b.version, {a: 2, y: 2});
+		// The state still works, and takes the edits as had.
+		Assert.is(b.receive(first), null);
+		b.applyEdit(new Edit([8, "", ".", 8]));
+		b.undo();
+		Assert.is(b.value, "XX\nabc!?");
+	},
+);
+
+collabTest("one bad message while paused loses none of the others", () => {
+	const {states: [a, b]} = network("abc", ["a", "b"]);
+	const sent: StateMessage[] = a.since({});
+	Assert.equal(sent, []);
+	a.applyEdit(new Edit([3, "", "d", 3]));
+	a.applyEdit(new Edit([4, "", "e", 4]));
+	const [first, second] = a.since({});
+	b.pause();
+	for (const message of [first, BAD, second]) {
+		Assert.is(b.receive(message), null);
+	}
+
+	Assert.throws(() => b.resume(), /1@z does not fit/);
+	Assert.is(b.value, "abcde");
+	Assert.is(b.resume(), null);
+	Assert.not.ok("z" in b.version);
+});
+
+collabTest("a TrimmedError is thrown before any other", () => {
+	const a = new EditableState({id: "a", undoLimit: 0});
+	a.setValue("abc");
+	a.checkpoint();
+	Assert.is(a.trim(), 1);
+	const old: StateMessage = {id: [1, "y"], parents: [], edit: [0, "", "x", 0]};
+	a.pause();
+	a.receive({...BAD, id: [2, "z"], parents: [[1, "a"]]});
+	a.receive(old);
+	Assert.throws(() => a.resume(), (err: Error) => err.name === "TrimmedError");
+	Assert.is(a.value, "abc");
+});
+
+collabTest("a review drops a message which no copy could have made", () => {
+	const {states: [a]} = network("abc", ["a", "b"]);
+	a.applyEdit(new Edit([0, "a", "A", 3]));
+	const review = a.review();
+	Assert.throws(() => review.receive(BAD), /does not fit/);
+	Assert.equal(review.version, a.version);
+	a.applyEdit(new Edit([3, "", "d", 3]));
+	a.applyEdit(new Edit([1, "bc", "", 4]));
+	for (const message of a.since(review.version)) {
+		review.receive(message);
+	}
+
+	Assert.equal(review.compare(), a.review().compare());
+	Assert.is(review.read(a.version), "Ad");
+});
+
 collabTest.run();

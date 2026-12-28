@@ -251,6 +251,44 @@ test("nothing anyone saw is lost when the server is killed", async () => {
 	}
 });
 
+test("a client which sends nonsense goes alone", async () => {
+	const data = join(mkdtempSync(join(tmpdir(), "revise-")), "documents.db");
+	const server = start(data);
+	const good = new Typist();
+	try {
+		good.connect();
+		await expect.poll(() => !!good.state, {timeout: 15_000}).toBe(true);
+		const goodSocket = good.socket;
+		const hello = JSON.stringify({type: "hello", protocol: PROTOCOL});
+		const codes = await Promise.all(
+			[
+				[hello, `{"type":"version"}`],
+				[hello, `{"type":"version","version":{"a":"b"}}`],
+				[hello, `{"type":"version","version":{},"reach":[1]}`],
+				[hello, "{"],
+				["null"],
+				[`{"type":"hello","protocol":${PROTOCOL},"id":1}`],
+				[`{"type":"hello","protocol":${PROTOCOL},"id":"x","version":[]}`],
+			].map((frames) => new Promise<number>((resolve) => {
+				const socket = new WebSocket(base.replace("http", "ws") + "socket");
+				socket.onopen = () => frames.forEach((frame) => socket.send(frame));
+				socket.onclose = ({code}) => resolve(code);
+			})),
+		);
+		expect(codes).toEqual(codes.map(() => 1007));
+		good.type("a");
+		await expect.poll(() => {
+			good.report();
+			return good.unconfirmed.length;
+		}).toBe(0);
+		expect(good.socket).toBe(goodSocket);
+	} finally {
+		good.stopped = true;
+		good.socket?.close();
+		server.kill();
+	}
+});
+
 test("a client which breaks the rules disturbs nobody else", async () => {
 	const data = join(mkdtempSync(join(tmpdir(), "revise-")), "documents.db");
 	const server = start(data);

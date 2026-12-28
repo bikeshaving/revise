@@ -10,6 +10,8 @@ import type {
 	StateVersion,
 } from "@b9g/revise/state.js";
 
+import {clockIn} from "./protocol.ts";
+
 /** How long a pause ends a change, in milliseconds. */
 const PAUSE = 60_000;
 
@@ -54,7 +56,7 @@ export function versionAt(
 ): StateVersion {
 	const version: StateVersion = {};
 	for (const {id: [clock, site]} of messages.slice(0, count)) {
-		version[site] = Math.max(version[site] ?? 0, clock);
+		version[site] = Math.max(clockIn(version, site), clock);
 	}
 
 	return version;

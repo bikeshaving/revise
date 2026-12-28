@@ -63,7 +63,8 @@ leaves the page as it is, even if you refresh, and the state holds edits from
 other people. Both catch up when the composition is over.
 
 After each render it calls `contentArea.source("render")` to tag the DOM
-update, restores the selection, and scrolls the cursor into view.
+update and restores the selection. After the user's own edits it scrolls the
+cursor into view; other people's edits leave the page where it is.
 
 ## Props
 
@@ -77,3 +78,4 @@ update, restores the selection, and scrolls the cursor into view.
 | Event | Bubbles | Description |
 |-------|---------|-------------|
 | `statechange` | Yes | Dispatched after every edit, undo, or redo. Listen with `onstatechange` on the component element to trigger a parent re-render. |
+| `stateerror` | Yes | Dispatched with `event.detail.error` when the state throws while handling input: from your own `send`, or a `TrimmedError` for an edit which came during a composition. The editor is up to date by then and keeps working. Call `preventDefault()` once you have dealt with it, or it is reported as an uncaught error. |

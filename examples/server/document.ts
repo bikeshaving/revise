@@ -289,6 +289,10 @@ export class Document {
 
 			this.state.receive(message);
 			fresh.push(message);
+			// Its author can undo it, though the last report was too early to say.
+			if (!this.reaches.get(message.id[1])) {
+				this.reaches.set(message.id[1], message.id);
+			}
 		}
 
 		// Throws now, if at all, before any of it is saved.

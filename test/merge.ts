@@ -9,6 +9,7 @@ import {
 	forgetCopy,
 	hasEdit,
 	joinLog,
+	messagesSince,
 	readValue,
 	receiveMessage,
 	revertEdits,
@@ -1344,6 +1345,126 @@ test("a message which needs trimmed edits throws, and changes nothing", () => {
 	Assert.is(joined.value, "aab12");
 });
 
+const BAD_MESSAGES: Array<[name: string, message: unknown]> = [
+	["no shape", {}],
+	["no edit and no revert", {id: [1, "z"], parents: []}],
+	["an edit and a revert", {id: [1, "z"], parents: [], edit: [4], revert: []}],
+	["bad parents", {id: [1, "z"], parents: [null], edit: [4]}],
+	["parts of no edit", {id: [1, "z"], parents: [], edit: [4, "", "x"]}],
+	["a place between", {id: [1, "z"], parents: [], edit: [1.5, "", "x", 4]}],
+	["a longer document", {id: [1, "z"], parents: [], edit: [10, "", "x", 10]}],
+	["a shorter document", {id: [1, "z"], parents: [], edit: [1, "", "x", 1]}],
+	["other text", {id: [1, "z"], parents: [], edit: [0, "zz", "", 4]}],
+	["a revert of itself", {id: [1, "z"], parents: [], revert: [[1, "z"]]}],
+	[
+		"a longer document than its parent's",
+		{id: [2, "z"], parents: [[1, "a"]], edit: [6, "", "x", 6]},
+	],
+	[
+		"other text than its parent's",
+		{id: [2, "z"], parents: [[1, "a"]], edit: [4, "b", "", 5]},
+	],
+	[
+		"a revert of what it had not seen",
+		{id: [2, "z"], parents: [[1, "b"]], revert: [[1, "a"]]},
+	],
+];
+
+test("a message which no copy could have made changes nothing", () => {
+	const a = new Copy("a", "abcd");
+	const b = new Copy("b", "abcd");
+	const c = new Copy("c", "abcd");
+	const first = a.edit(new Edit([4, "", "!", 4]));
+	const second = b.edit(new Edit([0, "a", "A", 4]));
+	c.receive(first);
+	c.receive(second);
+	const before = JSON.stringify([c.value, c.version, c.snapshot()]);
+	for (const [name, message] of BAD_MESSAGES) {
+		// It is no duplicate the second time, as it never counted.
+		for (let i = 0; i < 2; i++) {
+			Assert.throws(() => c.receive(message as StateMessage), undefined, name);
+		}
+
+		const after = JSON.stringify([c.value, c.version, c.snapshot()]);
+		Assert.is(after, before, name);
+	}
+
+	// Its copy can still send a good one by the same name.
+	const good: StateMessage = {id: [1, "z"], parents: [], edit: [1, "b", "", 4]};
+	Assert.ok(c.receive(good));
+	Assert.is(c.value, "Acd!");
+	const d = new Copy("d", "abcd");
+	for (const message of [good, second, first]) {
+		d.receive(message);
+	}
+
+	Assert.is(d.value, c.value);
+});
+
+test("a bad edit is told from a good one however old it is", () => {
+	const a = new Copy("a", "abcd");
+	const away = new Copy("b", "abcd");
+	for (let i = 0; i < 3000; i++) {
+		a.edit(new Edit([4 + i, "", "x", 4 + i]));
+	}
+
+	Assert.ok(a.log.packed.length);
+	const {value} = a;
+	for (const edit of [[0, "", "y", 5], [0, "b", "", 4]]) {
+		Assert.throws(() => a.receive({id: [1, "c"], parents: [], edit}));
+		Assert.is(a.value, value);
+	}
+
+	Assert.ok(a.receive(away.edit(new Edit([1, "bc", "", 4]))));
+	Assert.is(a.value, value.replace("bc", ""));
+	const joined = Copy.from("d", a.snapshot());
+	Assert.is(joined.value, a.value);
+});
+
+test("a local edit which deletes other text throws", () => {
+	const a = new Copy("a", "abc");
+	Assert.throws(() => a.edit(new Edit([0, "x", "", 3])), /does not fit/);
+	Assert.is(a.value, "abc");
+	Assert.equal(a.version, {});
+});
+
+test("a copy from a trimmed snapshot waits for those it knows from it", () => {
+	const a = new Copy("a");
+	a.edit(new Edit([0, "", "hello", 0]));
+	Assert.is(a.trim(), 1);
+	const b = Copy.from("b", a.snapshot());
+	const c = Copy.from("c", a.snapshot());
+	b.edit(new Edit([5, "", "!", 5]));
+	Assert.is(b.trim(), 0, "a may not have seen it");
+	const late = a.edit(new Edit([0, "", "X", 5]));
+	Assert.ok(b.receive(late));
+	Assert.is(b.value, "Xhello!");
+	Assert.is(b.trim({a: b.version}), 2);
+
+	c.edit(new Edit([5, "", "?", 5]));
+	c.forget("a");
+	Assert.is(c.trim(), 1, "nobody is left to wait for");
+});
+
+test("a copy can have any name", () => {
+	const names = ["constructor", "toString", "__proto__", "hasOwnProperty"];
+	const copies = names.map((name) => new Copy(name));
+	const messages = copies.map((copy) => copy.edit(new Edit([0, "", "x", 0])));
+	const all = new Copy("valueOf");
+	for (const message of messages) {
+		all.receive(message);
+	}
+
+	Assert.is(messagesSince(all.log, {}).length, names.length);
+	Assert.is(messagesSince(all.log, all.version).length, 0);
+	Assert.is(all.trim(), 0);
+	Assert.is(all.trim(JSON.parse("{}")), 0);
+	const versions = Object.fromEntries(names.map((name) => [name, all.version]));
+	Assert.is(all.trim(versions), names.length);
+	Assert.throws(() => messagesSince(all.log, {}), /trimmed/);
+	Assert.is(Copy.from("e", all.snapshot()).value, "xxxx");
+});
+
 test("a long log is packed, and unpacked for what reaches back into it", () => {
 	const base = "0123456789";
 	const a = new Copy("a", base);
@@ -1374,7 +1495,7 @@ test("a long log is packed, and unpacked for what reaches back into it", () => {
 	// These were made without seeing any of it.
 	const late = [
 		away.edit(new Edit([5, "", "late", 10])),
-		away.edit(new Edit([12, "56", "", 14])),
+		away.edit(new Edit([12, "89", "", 14])),
 	];
 	for (const message of late) {
 		a.receive(message);
