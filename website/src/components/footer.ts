@@ -32,7 +32,7 @@ export function Footer() {
 					opacity: 0.7;
 				`}
 			>
-				MIT Licensed ${"·"} Made with Crank.js
+				MIT Licensed ${"·"} Made with Crank.js ${"·"} A <a href="https://bikeshaving.org">Bike Shaving</a> project
 			</p>
 		</footer>
 	`;
