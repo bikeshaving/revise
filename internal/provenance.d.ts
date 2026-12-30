@@ -2,6 +2,7 @@ import type { Checkpoint } from "./codec.js";
 import type { StateMessage } from "./message.js";
 export type { Checkpoint };
 declare const _count: unique symbol;
+declare const _time: unique symbol;
 declare const _pending: unique symbol;
 declare const _last: unique symbol;
 declare const _advance: unique symbol;
@@ -20,6 +21,8 @@ export declare function verifySignature(checkpoint: Checkpoint): Promise<boolean
 export declare class HistoryChain {
     readonly document: string;
     [_count]: number;
+    /** The time of the last checkpoint. */
+    [_time]: number;
     [_pending]: Uint8Array[];
     [_last]: Promise<Uint8Array>;
     /**
@@ -34,6 +37,9 @@ export declare class HistoryChain {
     /**
      * Signs the history as it stands, at the given time by the server's
      * clock. Messages added while this runs belong to the next checkpoint.
+     *
+     * The times of a history never go back. If the clock has, the checkpoint
+     * has the time of the one before it, until the clock catches up.
      */
     checkpoint(time: number, keys: CryptoKeyPair): Promise<Checkpoint>;
     /**

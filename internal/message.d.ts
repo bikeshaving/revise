@@ -74,6 +74,8 @@ export type StateVersion = Record<string, number>;
 export declare class TrimmedError extends Error {
     constructor([clock, site,]: EditId, problem?: string);
 }
+/** The clock which a version has for a site, or 0. Any string can be a site. */
+export declare function clockIn(version: StateVersion, site: string): number;
 export declare function compareIds(a: EditId, b: EditId): number;
 /**
  * Throws unless the message's clock is one more than the highest clock of
@@ -82,5 +84,10 @@ export declare function compareIds(a: EditId, b: EditId): number;
  * which took it would run out of clocks.
  */
 export declare function checkClock({ id: [clock], parents }: StateMessage): void;
+/**
+ * Throws unless a message has the shape of one which a copy could have made.
+ * Whether it fits the document depends on the edits before it.
+ */
+export declare function checkMessage(message: StateMessage): void;
 /** Throws unless a presence is one which a copy could have made. */
 export declare function checkPresence(presence: StatePresence): void;

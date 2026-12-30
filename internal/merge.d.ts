@@ -55,6 +55,8 @@ export declare class Entry implements Seen {
     applied: Array<string | number>;
     /** Whether the union string still records which characters are this edit's. */
     live: boolean;
+    /** The length of its author's document after it, if it is known. */
+    length: number | undefined;
     constructor(id: EditId, parents: EditId[] | null, edit: Array<string | number> | null, base: Map<string, number>);
     get(site: string): number | undefined;
     [Symbol.iterator](): Iterator<[string, number]>;
@@ -213,6 +215,8 @@ export interface Log {
     /** For each copy, the highest clock of its edits which are not live. */
     folded: Map<string, number>;
     peers: Map<string, Peer>;
+    /** The copies which have left for good, which trimming does not wait for. */
+    forgotten: Set<string>;
     /** The edits kept live for reverts to come, if there have been any. */
     hold: Hold | null;
 }
@@ -230,9 +234,12 @@ export declare function addEdit(log: Log, edit: Edit): StateMessage;
  * message was a duplicate, or it is waiting for an edit it depends on.
  *
  * `onStep` is called with each message which goes in, in order, and the change
- * it makes.
+ * it makes. If one of them cannot go in, the rest still do, and then this
+ * throws.
  */
 export declare function receiveMessage(log: Log, message: StateMessage, onStep?: (message: StateMessage, change: Edit) => void): Edit | null;
+/** Which of two errors to throw: the first, but a TrimmedError before others. */
+export declare function worse(a: unknown, b: unknown): unknown;
 /** Whether the edit with the given id is in the log, or was trimmed from it. */
 export declare function hasEdit(log: Log, id: EditId): boolean;
 /** The number of edits in the log. */

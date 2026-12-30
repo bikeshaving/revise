@@ -27,7 +27,7 @@ __export(state_exports, {
   selectionRangeFromEdit: () => selectionRangeFromEdit
 });
 module.exports = __toCommonJS(state_exports);
-var import_edit4 = require("./edit.cjs");
+var import_edit5 = require("./edit.cjs");
 
 // src/internal/history.ts
 var import_edit = require("./edit.cjs");
@@ -304,12 +304,13 @@ function shiftKeysAfterInsert(keys, start, length) {
 }
 
 // src/internal/merge.ts
-var import_edit3 = require("./edit.cjs");
+var import_edit4 = require("./edit.cjs");
 
 // src/internal/codec.ts
-var import_edit2 = require("./edit.cjs");
+var import_edit3 = require("./edit.cjs");
 
 // src/internal/message.ts
+var import_edit2 = require("./edit.cjs");
 var TrimmedError = class extends Error {
   constructor([
     clock,
@@ -319,6 +320,9 @@ var TrimmedError = class extends Error {
     this.name = "TrimmedError";
   }
 };
+function clockIn(version, site) {
+  return Object.hasOwn(version, site) ? version[site] : 0;
+}
 function compareIds(a, b) {
   return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }
@@ -331,6 +335,23 @@ function checkClock({ id: [clock], parents }) {
     throw new Error(
       `Message has clock ${clock}, but its parents make it ${highest + 1}`
     );
+  }
+}
+function isId(id) {
+  return Array.isArray(id) && id.length === 2 && Number.isSafeInteger(id[0]) && id[0] > 0 && typeof id[1] === "string";
+}
+function checkMessage(message) {
+  const { id, parents, edit, revert } = message;
+  if (!isId(id) || !Array.isArray(parents) || !parents.every(isId) || !edit === !revert || // An edit can only revert those before it.
+  revert && !(Array.isArray(revert) && revert.every((target) => isId(target) && target[0] < id[0]))) {
+    throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+  }
+  checkClock(message);
+  if (edit) {
+    const { parts } = new import_edit2.Edit(edit);
+    if (!parts.every((part) => typeof part === "string" || Number.isSafeInteger(part))) {
+      throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+    }
   }
 }
 function checkPresence(presence) {
@@ -582,7 +603,7 @@ var Reader = class {
   }
 };
 var encoder = new TextEncoder();
-var strict = new TextDecoder("utf-8", { fatal: true });
+var strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function wtf8(s) {
   if (s.isWellFormed()) {
     return encoder.encode(s);
@@ -654,7 +675,7 @@ function unwtf8(b) {
 }
 function checkEdit(parts) {
   try {
-    new import_edit2.Edit(parts);
+    new import_edit3.Edit(parts);
   } catch (err) {
     throw new FormatError(`Bad edit: ${err.message}`);
   }
@@ -802,7 +823,7 @@ function writeMessage(w, context, message) {
   if (revert ? parts : !parts) {
     throw new TypeError("A message has either an edit or a revert");
   } else if (parts) {
-    new import_edit2.Edit(parts);
+    new import_edit3.Edit(parts);
   } else {
     checkIds(revert);
   }
@@ -1393,6 +1414,8 @@ var Entry = class {
   applied;
   /** Whether the union string still records which characters are this edit's. */
   live;
+  /** The length of its author's document after it, if it is known. */
+  length;
   constructor(id, parents, edit, base) {
     this.id = id;
     this.parents = parents;
@@ -1402,6 +1425,7 @@ var Entry = class {
     this.base = base;
     this.applied = void 0;
     this.live = true;
+    this.length = edit ? lengthAfter(edit) : void 0;
   }
   get(site) {
     return site === this.id[1] ? this.id[0] : this.base.get(site);
@@ -1416,6 +1440,13 @@ var END = {};
 var MIN_LIMIT = 64;
 var MIN_HOLD = 32;
 var MAX_HOLD = 8;
+function lengthAfter(parts) {
+  let length = parts[parts.length - 1];
+  for (let i = 1; i < parts.length; i += 3) {
+    length += parts[i + 1].length - parts[i].length;
+  }
+  return length;
+}
 function keyOf(id) {
   return id[0] + "@" + id[1];
 }
@@ -1608,7 +1639,7 @@ function lift(segments, entry, all, length, cursor) {
   };
   let i = 0;
   let offset = 0;
-  const operations = new import_edit3.Edit(entry.edit).operations();
+  const operations = new import_edit4.Edit(entry.edit).operations();
   let skipped = 0;
   if (cursor) {
     const start = operations[0].type === "retain" ? operations[0].end : 0;
@@ -1712,7 +1743,7 @@ function lift(segments, entry, all, length, cursor) {
   }
   pushSegment(insertSeq, length - passed, false);
   pushSegment(deleteSeq, length - passed, false);
-  return new import_edit3.Edit(synthesize(insertSeq, inserted, deleteSeq, deleted));
+  return new import_edit4.Edit(synthesize(insertSeq, inserted, deleteSeq, deleted));
 }
 function fold(segments, entries) {
   const result = [];
@@ -1787,7 +1818,7 @@ function changeOf(segments, added) {
       }
     }
   }
-  return new import_edit3.Edit(synthesize(insertSeq, inserted, deleteSeq, deleted));
+  return new import_edit4.Edit(synthesize(insertSeq, inserted, deleteSeq, deleted));
 }
 var BLOCK = 1024;
 function createLog(id, value = "") {
@@ -1813,6 +1844,7 @@ function createLog(id, value = "") {
     live: [],
     folded: /* @__PURE__ */ new Map(),
     peers: /* @__PURE__ */ new Map(),
+    forgotten: /* @__PURE__ */ new Set(),
     hold: null
   };
 }
@@ -1859,16 +1891,26 @@ function addEdit(log, edit) {
     parents: Array.from(log.heads.values()),
     edit: edit.parts.slice()
   };
+  checkFits(log, message, log.length);
   integrate(log, message);
   return message;
 }
 function receiveMessage(log, message, onStep) {
-  checkClock(message);
+  let change = null;
+  admit(log, message, (next) => {
+    const step2 = integrate(log, next);
+    change = change ? change.compose(step2) : step2;
+    onStep?.(next, step2);
+  }, () => log.length);
+  return change;
+}
+function admit(log, message, add, length) {
+  checkMessage(message);
   if (hasEdit(log, message.id)) {
-    return null;
+    return;
   }
   log.waiting.push(message);
-  let change = null;
+  let error;
   for (let progress = true; progress; ) {
     progress = false;
     for (let i = 0; i < log.waiting.length; i++) {
@@ -1877,18 +1919,84 @@ function receiveMessage(log, message, onStep) {
         log.waiting.splice(i--, 1);
       } else if (next.parents.every((parent) => hasEdit(log, parent))) {
         log.waiting.splice(i--, 1);
-        unpackFor(log, next.parents, next.revert);
-        if (isTrimmed(log, next)) {
-          throw new TrimmedError(next.id);
+        try {
+          unpackFor(log, next.parents, next.revert);
+          if (isTrimmed(log, next)) {
+            throw new TrimmedError(next.id);
+          }
+          checkFits(log, next, length?.());
+        } catch (err) {
+          error = worse(error, err);
+          continue;
         }
-        const step2 = integrate(log, next);
-        change = change ? change.compose(step2) : step2;
-        onStep?.(next, step2);
+        add(next);
         progress = true;
       }
     }
   }
-  return change;
+  if (error) {
+    throw error;
+  }
+}
+function worse(a, b) {
+  return !a || b instanceof TrimmedError && !(a instanceof TrimmedError) ? b : a;
+}
+function areHeads(log, parents) {
+  return parents.length === log.heads.size && parents.every((parent) => log.heads.has(keyOf(parent)));
+}
+function checkFits(log, message, length) {
+  const { id, parents, edit, revert } = message;
+  const fail = () => {
+    throw new Error(
+      `Edit ${id[0]}@${id[1]} does not fit the document it was made for`
+    );
+  };
+  if (revert) {
+    const seen2 = new Entry(id, null, null, seenOf(log, id, parents));
+    if (!revert.every(([clock, site]) => (seen2.get(site) ?? 0) >= clock)) {
+      fail();
+    }
+    return;
+  }
+  const parts = edit;
+  const expected = parts[parts.length - 1];
+  const direct = length !== void 0 && areHeads(log, parents);
+  const known = direct ? length : parents.length === 1 ? entryOf(log, parents[0])?.length : void 0;
+  if (known !== void 0) {
+    if (known !== expected) {
+      fail();
+    } else if (parts.every((part, i2) => i2 % 3 !== 1 || part === "")) {
+      return;
+    }
+  }
+  const seen = new Entry(id, null, null, seenOf(log, id, parents));
+  if (!direct) {
+    enlivenUnseen(log, seen);
+  }
+  let start = 0;
+  let i = 0;
+  for (const segment of log.segments) {
+    if (!(direct ? isVisible(segment) : isVisibleIn(segment, seen))) {
+      continue;
+    }
+    const { text } = segment;
+    const end = start + text.length;
+    for (; i < parts.length - 1; i += 3) {
+      const at = parts[i];
+      const deleted = parts[i + 1];
+      const from = Math.max(at, start);
+      const to = Math.min(at + deleted.length, end);
+      if (from < to && deleted.slice(from - at, to - at) !== text.slice(from - start, to - start)) {
+        fail();
+      } else if (at + deleted.length > end) {
+        break;
+      }
+    }
+    start = end;
+  }
+  if (start !== expected) {
+    fail();
+  }
 }
 function isTrimmed(log, { parents, revert }) {
   return !hasSeenFloor(log, parents) || (revert ?? []).some((id) => hasEdit(log, id) && !entryOf(log, id));
@@ -1910,7 +2018,7 @@ function snapshotLog(log) {
     ...log.order.map((entry) => entry.applied)
   ];
   if (applied.length) {
-    let changes = applied.map((parts) => new import_edit3.Edit(parts));
+    let changes = applied.map((parts) => new import_edit4.Edit(parts));
     while (changes.length > 1) {
       const composed = [];
       for (let i = 0; i < changes.length; i += 2) {
@@ -1935,7 +2043,7 @@ function snapshotLog(log) {
 }
 function checkTrimmed(trimmed, version) {
   for (const [site, clock] of trimmed) {
-    if ((version[site] ?? 0) < clock) {
+    if (clockIn(version, site) < clock) {
       throw new TrimmedError([
         clock,
         site
@@ -1945,7 +2053,7 @@ function checkTrimmed(trimmed, version) {
 }
 function messagesSince(log, version) {
   checkTrimmed(log.trimmed, version);
-  const lacks = ([clock, site]) => (version[site] ?? 0) < clock;
+  const lacks = ([clock, site]) => clockIn(version, site) < clock;
   let first = log.packed.length;
   for (let { floor } = log; first > 0; { floor } = log.packed[first]) {
     if (![...floor].some(([site, clock]) => lacks([clock, site]))) {
@@ -2076,6 +2184,11 @@ function trimLog(log, versions, keep) {
       known.set(site, new Map(seen));
     }
   }
+  for (const site of log.version.keys()) {
+    if (site !== log.id && !known.has(site) && !log.forgotten.has(site)) {
+      known.set(site, /* @__PURE__ */ new Map());
+    }
+  }
   for (const site in versions) {
     if (site === log.id) {
       continue;
@@ -2086,7 +2199,7 @@ function trimLog(log, versions, keep) {
       covered = /* @__PURE__ */ new Map();
       known.set(site, covered);
     }
-    if ((report[site] ?? 0) <= (log.version.get(site) ?? 0)) {
+    if (clockIn(report, site) <= (log.version.get(site) ?? 0)) {
       for (const other in report) {
         if ((covered.get(other) ?? 0) < report[other]) {
           covered.set(other, report[other]);
@@ -2206,13 +2319,7 @@ function placeSelection(log, {
     const limit = log.peers.get(id)?.limit ?? MIN_LIMIT;
     log.peers.set(id, { seen, unseen, limit: Math.max(limit, 2 * unseen) });
   }
-  if (isStale(log, seen)) {
-    const entries = [];
-    for (const [site, own] of log.sites) {
-      entries.push(...own.slice(indexAfter(own, seen.get(site) ?? 0)));
-    }
-    enliven(log, closure(entries));
-  }
+  enlivenUnseen(log, seen);
   const { start, end, direction } = selection;
   if (start === end) {
     const index = placeIndex(log, seen, start, false);
@@ -2283,28 +2390,7 @@ var Review = class {
    * depends on an edit still to come waits for it.
    */
   receive(message) {
-    checkClock(message);
-    const log = this[_log];
-    if (hasEdit(log, message.id)) {
-      return;
-    }
-    log.waiting.push(message);
-    for (let progress = true; progress; ) {
-      progress = false;
-      for (let i = 0; i < log.waiting.length; i++) {
-        const next = log.waiting[i];
-        if (hasEdit(log, next.id)) {
-          log.waiting.splice(i--, 1);
-        } else if (next.parents.every((parent) => hasEdit(log, parent))) {
-          log.waiting.splice(i--, 1);
-          if (isTrimmed(log, next)) {
-            throw new TrimmedError(next.id);
-          }
-          this[_add](next);
-          progress = true;
-        }
-      }
-    }
+    admit(this[_log], message, (next) => this[_add](next));
   }
   /** The text as of a version. */
   read(version) {
@@ -2370,7 +2456,7 @@ var Review = class {
     const log = this[_log];
     const { id, parents, revert } = message;
     const entry = createEntry(log, message);
-    const direct = parents.length === log.heads.size && parents.every((parent) => log.heads.has(keyOf(parent)));
+    const direct = areHeads(log, parents);
     if (revert) {
       link(log, entry, revert);
     } else {
@@ -2432,6 +2518,7 @@ function causesOf(segment, before, after) {
 function forgetCopy(log, id) {
   log.latest.delete(id);
   log.peers.delete(id);
+  log.forgotten.add(id);
 }
 function revertEdits(log, ids, change) {
   unpackFor(log, Array.from(log.heads.values()), ids);
@@ -2537,6 +2624,15 @@ function enliven(log, entries) {
     refresh(log, indexOf(log, first.id), (entry) => entries.has(entry));
   }
 }
+function enlivenUnseen(log, seen) {
+  if (isStale(log, seen)) {
+    const entries = [];
+    for (const [site, own] of log.sites) {
+      entries.push(...own.slice(indexAfter(own, seen.get(site) ?? 0)));
+    }
+    enliven(log, closure(entries));
+  }
+}
 function windowStart(log, k) {
   for (; ; ) {
     let earliest = k;
@@ -2592,7 +2688,7 @@ function createEntry(log, { id, parents, edit }) {
   return new Entry(
     id,
     implied ? null : parents,
-    edit ? new import_edit3.Edit(edit).parts : null,
+    edit ? new import_edit4.Edit(edit).parts : null,
     seenOf(log, id, parents)
   );
 }
@@ -2605,7 +2701,7 @@ function integrate(log, message, known) {
     );
   }
   const entry = createEntry(log, message);
-  const direct = parents.length === log.heads.size && parents.every((parent) => log.heads.has(keyOf(parent)));
+  const direct = areHeads(log, parents);
   let position = log.entries.length;
   while (position > 0 && compareIds(log.entries[position - 1].id, id) > 0) {
     position--;
@@ -2617,6 +2713,7 @@ function integrate(log, message, known) {
   log.heads.set(keyOf(id), id);
   log.version.set(id[1], id[0]);
   log.latest.set(id[1], entry);
+  log.forgotten.delete(id[1]);
   log.clock = Math.max(log.clock, id[0]);
   let entries = log.sites.get(id[1]);
   if (!entries) {
@@ -2661,7 +2758,7 @@ function integrate(log, message, known) {
     log.live.push(entry);
   } else if (direct) {
     lift(log.segments, entry, true);
-    change = new import_edit3.Edit(entry.edit);
+    change = new import_edit4.Edit(entry.edit);
     log.live.push(entry);
   } else if (isStale(log, entry)) {
     change = replay(log, position, entry);
@@ -2672,8 +2769,9 @@ function integrate(log, message, known) {
   entry.applied = change.parts;
   log.order.push(entry);
   log.value = null;
-  for (let i = 1; i < change.parts.length; i += 3) {
-    log.length += change.parts[i + 1].length - change.parts[i].length;
+  log.length = lengthAfter(change.parts);
+  if (direct) {
+    entry.length = log.length;
   }
   const { hold } = log;
   if (hold && !message.revert && ++hold.idle > hold.size) {
@@ -2802,7 +2900,7 @@ function rebuild(log, k, keep, added, left) {
   const size = window.length;
   let text = readValue(log);
   for (let i = 1, n = size - (added ? 1 : 0); i <= n; i++) {
-    text = unapply(new import_edit3.Edit(log.order[log.order.length - i].applied), text);
+    text = unapply(new import_edit4.Edit(log.order[log.order.length - i].applied), text);
   }
   const queues = /* @__PURE__ */ new Map();
   for (let i = 0; i < size; i++) {
@@ -2934,6 +3032,7 @@ var _announce = /* @__PURE__ */ Symbol.for("EditableState._announce");
 var _place = /* @__PURE__ */ Symbol.for("EditableState._place");
 var _follow = /* @__PURE__ */ Symbol.for("EditableState._follow");
 var _movePeers = /* @__PURE__ */ Symbol.for("EditableState._movePeers");
+var _followRemote = /* @__PURE__ */ Symbol.for("EditableState._followRemote");
 function selectionRangeFromEdit(edit) {
   const ops = edit.operations();
   let newIndex = 0;
@@ -3027,7 +3126,7 @@ var EditableState = class {
         const group = new HistoryGroup(step2.ids, {
           id: step2.id,
           edits: step2.edits,
-          edit: step2.edit ? new import_edit4.Edit(step2.edit) : null,
+          edit: step2.edit ? new import_edit5.Edit(step2.edit) : null,
           mark: step2.edit ? 0 : -1,
           skipped: step2.skipped
         });
@@ -3199,7 +3298,13 @@ var EditableState = class {
    *
    * Throws a TrimmedError if the message needs edits which `trim()` has
    * discarded, as one from a copy which was forgotten too soon can. This copy
-   * then has to start again from a snapshot which has them.
+   * then has to start again from a snapshot which has them. Throws another
+   * error for a message which no copy could have made. Such a message is
+   * dropped, and changes nothing.
+   *
+   * A message can let in others which were waiting for it. If one of those
+   * cannot go in, the rest still do, so when this throws, the value may have
+   * changed all the same.
    *
    * The selection moves with the text around it, instead of jumping to the
    * remote change, and the history keeps its place.
@@ -3209,24 +3314,18 @@ var EditableState = class {
       this[_held].push(message);
       return null;
     }
-    const edit = receiveMessage(this[_log2], message, ({ id }, change) => {
-      this[_movePeers](change, id[1]);
-    });
-    if (!edit) {
-      return null;
+    let edit = null;
+    try {
+      receiveMessage(this[_log2], message, ({ id }, step2) => {
+        edit = edit ? edit.compose(step2) : step2;
+        this[_movePeers](step2, id[1]);
+      });
+    } finally {
+      if (edit) {
+        this[_followRemote](edit);
+      }
     }
-    for (const presence of this[_early].values()) {
-      this[_place](presence);
-    }
-    this[_foreign]++;
-    this[_generation]++;
-    this[_history].checkpoint();
-    this[_keyer].transform(edit);
-    if (this[_selection]) {
-      this[_selection] = mapSelection(this[_selection], edit);
-    }
-    this[_source] = "remote";
-    return caretAfter(edit) ? edit : null;
+    return edit && caretAfter(edit) ? edit : null;
   }
   /**
    * Holds the messages given to `receive()` until `resume()`, so that only
@@ -3240,16 +3339,27 @@ var EditableState = class {
   /**
    * Takes the messages held since `pause()`. Returns the change they made to
    * the value, or null if there was none.
+   *
+   * Throws what `receive()` throws for any of them, once it has taken the
+   * rest, so when this throws, the value may have changed all the same.
    */
   resume() {
     const held = this[_held] ?? [];
     this[_held] = null;
     let change = null;
+    let error;
     for (const message of held) {
-      const edit = this.receive(message);
-      if (edit) {
-        change = change ? change.compose(edit) : edit;
+      try {
+        const edit = this.receive(message);
+        if (edit) {
+          change = change ? change.compose(edit) : edit;
+        }
+      } catch (err) {
+        error = worse(error, err);
       }
+    }
+    if (error) {
+      throw error;
     }
     return change;
   }
@@ -3328,7 +3438,7 @@ var EditableState = class {
     };
   }
   setValue(newValue, options) {
-    const edit = import_edit4.Edit.diff(this.value, newValue);
+    const edit = import_edit5.Edit.diff(this.value, newValue);
     this.applyEdit(edit, options);
   }
   /**
@@ -3472,7 +3582,8 @@ var EditableState = class {
    * which may be out of date. Every copy of the document must be accounted
    * for, including any which started from a snapshot, either there or by
    * having sent this one an edit. A copy with neither keeps everything from
-   * being discarded. A copy which has never had company can trim with no
+   * being discarded, so after starting from a snapshot, `forget()` those in
+   * its `version` which have left. A copy which has never had company can trim with no
    * versions.
    *
    * An edit can go once each other copy is known to have integrated it: the
@@ -3483,7 +3594,9 @@ var EditableState = class {
    *
    * `reaches` are the `reach` other copies reported with those versions.
    * Nothing from the oldest of them on, or from this copy's own, is
-   * discarded. A copy with a revert on its way keeps it in its reach until
+   * discarded. A copy may be able to revert an edit it made since its report:
+   * if it reported no reach, count the first edit received from it since as
+   * its reach until it reports again. A copy with a revert on its way keeps it in its reach until
    * the revert is in the version it reports.
    *
    * Returns the number of edits discarded.
@@ -3553,6 +3666,20 @@ var EditableState = class {
     if (this[_shown]) {
       this[_shown] = move(this.id, this[_shown]);
     }
+  }
+  /** Follows a change which others have made. */
+  [_followRemote](edit) {
+    for (const presence of this[_early].values()) {
+      this[_place](presence);
+    }
+    this[_foreign]++;
+    this[_generation]++;
+    this[_history].checkpoint();
+    this[_keyer].transform(edit);
+    if (this[_selection]) {
+      this[_selection] = mapSelection(this[_selection], edit);
+    }
+    this[_source] = "remote";
   }
   /** Follows a revert which this copy has made. */
   [_follow](edit) {

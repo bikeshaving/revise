@@ -7,13 +7,17 @@ a keyed reconciler, and a state coordinator — so that any framework can build
 editing experiences without fighting the DOM.
 
 ```
-npm install @b9g/revise
+npm install @b9g/revise@next
 ```
 
 ## Status
 
-Early beta. The API is stabilizing but may still change. Recommended for
-developers who aren’t afraid of stepping through DOM code in a debugger.
+0.2 is in beta, and this describes it. Its API may change from one beta to
+the next, collaboration and the binary format most of all, so depend on an
+exact version. `npm install @b9g/revise` installs 0.1, which has
+[its own README](https://github.com/bikeshaving/revise/tree/v0.1.7#readme).
+Recommended for developers who aren’t afraid of stepping through DOM code in
+a debugger.
 
 ## Quick Start
 
@@ -194,14 +198,18 @@ socket.onmessage = (event) => state.receive(JSON.parse(event.data));
   about who is typing.
 - `receive(message): Edit | null` — Apply an edit from another copy. Returns
   the change it made to this one, or null if it made none. Throws a
-  `TrimmedError` for one which needs edits that `trim()` discarded. The selection moves with the text around it
-  instead of jumping to the remote change.
+  `TrimmedError` for one which needs edits that `trim()` discarded, and
+  another error for one which no copy could have made, which it drops. If
+  the message lets in others which were waiting, and one of those can't go
+  in, the rest still do before it throws. The selection moves with the text
+  around it instead of jumping to the remote change.
 - `select(selection)` — Record where the selection is, so that remote edits
   move it from there. `Editable` from `@b9g/crankeditable` does this for
   you; call it yourself if you render the document another way.
 - `pause()` and `resume(): Edit | null` — Hold the edits received in between,
   so that the text stays as it is while an IME is composing.
-  `Editable` does this for you. If you render the document another way, leave
+  `Editable` does this for you. If any of them can't go in, `resume()` takes
+  the rest and then throws. If you render the document another way, leave
   the page and its selection alone while `area.composing` is true.
 - `undo()` and `redo()` take back this copy's own edits where that text is
   now, and leave everyone else's in place. Undo sends a revert, which every
@@ -278,7 +286,8 @@ reach it, that part can go:
   copy's id to a version it reported, which may be out of date. A copy which
   has sent this one an edit needs no report; the latest edit received from it
   says what it had seen. Every copy of the document must be accounted for one
-  way or the other, or nothing is discarded. A state which has never had
+  way or the other, or nothing is discarded, including those in the `version`
+  of a snapshot this one started from: `forget()` those which have left. A state which has never had
   company can trim with no versions.
 - `TrimmedError` — What `receive()` throws for an edit made before some of
   what was trimmed, such as one made offline by someone who was forgotten too
@@ -454,7 +463,8 @@ example server does, so that the history has all of the text: a checkpoint
 says nothing about a `value` the copies started from.
 
 - `HistoryChain` — `add(messages)` appends to the history;
-  `checkpoint(time, keys)` signs it as it stands; `new HistoryChain(id,
+  `checkpoint(time, keys)` signs it as it stands, never with an earlier time
+  than the last; `new HistoryChain(id,
   checkpoint)` carries on from the last one, without the messages before it; `verify(checkpoint)`
   throws unless a checkpoint is signed and matches the history so far.
 - `verifyHistory(bytes)` — Reads a stored history and checks each

@@ -1,4 +1,5 @@
 // src/internal/message.ts
+import { Edit } from "../edit.js";
 var TrimmedError = class extends Error {
   constructor([
     clock,
@@ -8,6 +9,9 @@ var TrimmedError = class extends Error {
     this.name = "TrimmedError";
   }
 };
+function clockIn(version, site) {
+  return Object.hasOwn(version, site) ? version[site] : 0;
+}
 function compareIds(a, b) {
   return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
 }
@@ -22,6 +26,23 @@ function checkClock({ id: [clock], parents }) {
     );
   }
 }
+function isId(id) {
+  return Array.isArray(id) && id.length === 2 && Number.isSafeInteger(id[0]) && id[0] > 0 && typeof id[1] === "string";
+}
+function checkMessage(message) {
+  const { id, parents, edit, revert } = message;
+  if (!isId(id) || !Array.isArray(parents) || !parents.every(isId) || !edit === !revert || // An edit can only revert those before it.
+  revert && !(Array.isArray(revert) && revert.every((target) => isId(target) && target[0] < id[0]))) {
+    throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+  }
+  checkClock(message);
+  if (edit) {
+    const { parts } = new Edit(edit);
+    if (!parts.every((part) => typeof part === "string" || Number.isSafeInteger(part))) {
+      throw new TypeError(`Bad message: ${JSON.stringify(message)}`);
+    }
+  }
+}
 function checkPresence(presence) {
   const { id, seq, parents, selection, author } = presence;
   const isIndex = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -31,7 +52,7 @@ function checkPresence(presence) {
 }
 
 // src/internal/codec.ts
-import { Edit } from "../edit.js";
+import { Edit as Edit2 } from "../edit.js";
 var FORMAT_VERSION = 1;
 var SIGNATURE = Uint8Array.of(
   237,
@@ -272,7 +293,7 @@ var Reader = class {
   }
 };
 var encoder = new TextEncoder();
-var strict = new TextDecoder("utf-8", { fatal: true });
+var strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function wtf8(s) {
   if (s.isWellFormed()) {
     return encoder.encode(s);
@@ -344,7 +365,7 @@ function unwtf8(b) {
 }
 function checkEdit(parts) {
   try {
-    new Edit(parts);
+    new Edit2(parts);
   } catch (err) {
     throw new FormatError(`Bad edit: ${err.message}`);
   }
@@ -492,7 +513,7 @@ function writeMessage(w, context, message) {
   if (revert ? parts : !parts) {
     throw new TypeError("A message has either an edit or a revert");
   } else if (parts) {
-    new Edit(parts);
+    new Edit2(parts);
   } else {
     checkIds(revert);
   }
@@ -902,8 +923,9 @@ function decodeMessages(bytes) {
 
 export {
   TrimmedError,
+  clockIn,
   compareIds,
-  checkClock,
+  checkMessage,
   checkPresence,
   FORMAT_VERSION,
   FormatError,
@@ -912,4 +934,4 @@ export {
   encodeMessages,
   decodeMessages
 };
-//# sourceMappingURL=chunk-VFXKMGNF.js.map
+//# sourceMappingURL=chunk-7Q2ZAXOD.js.map

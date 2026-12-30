@@ -34,9 +34,10 @@ __export(format_exports, {
 module.exports = __toCommonJS(format_exports);
 
 // src/internal/codec.ts
-var import_edit = require("./edit.cjs");
+var import_edit2 = require("./edit.cjs");
 
 // src/internal/message.ts
+var import_edit = require("./edit.cjs");
 function checkClock({ id: [clock], parents }) {
   let highest = 0;
   for (const [parent] of parents) {
@@ -297,7 +298,7 @@ var Reader = class {
   }
 };
 var encoder = new TextEncoder();
-var strict = new TextDecoder("utf-8", { fatal: true });
+var strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function wtf8(s) {
   if (s.isWellFormed()) {
     return encoder.encode(s);
@@ -369,7 +370,7 @@ function unwtf8(b) {
 }
 function checkEdit(parts) {
   try {
-    new import_edit.Edit(parts);
+    new import_edit2.Edit(parts);
   } catch (err) {
     throw new FormatError(`Bad edit: ${err.message}`);
   }
@@ -517,7 +518,7 @@ function writeMessage(w, context, message) {
   if (revert ? parts : !parts) {
     throw new TypeError("A message has either an edit or a revert");
   } else if (parts) {
-    new import_edit.Edit(parts);
+    new import_edit2.Edit(parts);
   } else {
     checkIds(revert);
   }
@@ -931,6 +932,7 @@ var SIGNATURE2 = { name: "ECDSA", hash: "SHA-256" };
 var HISTORY = "revise/history/1";
 var CHECKPOINT2 = "revise/checkpoint/1";
 var _count2 = /* @__PURE__ */ Symbol.for("HistoryChain._count");
+var _time = /* @__PURE__ */ Symbol.for("HistoryChain._time");
 var _pending2 = /* @__PURE__ */ Symbol.for("HistoryChain._pending");
 var _last = /* @__PURE__ */ Symbol.for("HistoryChain._last");
 var _advance = /* @__PURE__ */ Symbol.for("HistoryChain._advance");
@@ -1016,6 +1018,7 @@ var HistoryChain = class {
     }
     this.document = document;
     this[_count2] = from ? from.count : 0;
+    this[_time] = from ? from.time : 0;
     this[_pending2] = [];
     this[_last] = from ? Promise.resolve(from.hash.slice()) : sha256([utf8.encode(HISTORY), text(document)]);
   }
@@ -1042,9 +1045,13 @@ var HistoryChain = class {
   /**
    * Signs the history as it stands, at the given time by the server's
    * clock. Messages added while this runs belong to the next checkpoint.
+   *
+   * The times of a history never go back. If the clock has, the checkpoint
+   * has the time of the one before it, until the clock catches up.
    */
   async checkpoint(time, keys) {
     const { document, count } = this;
+    time = this[_time] = Math.max(time, this[_time]);
     const hash = await this[_advance]();
     const unsigned = { document, count, time, hash };
     const [key, signature] = await Promise.all([
@@ -1077,6 +1084,7 @@ var HistoryChain = class {
     } else if (!await verifySignature(checkpoint)) {
       throw new Error(`Bad signature at ${checkpoint.count}`);
     }
+    this[_time] = Math.max(this[_time], checkpoint.time);
   }
   /** Hashes what has been added since the last call. */
   [_advance]() {

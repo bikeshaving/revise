@@ -6,7 +6,7 @@ import {
   MessageEncoder,
   decodeMessages,
   encodeMessages
-} from "./_chunks/chunk-VFXKMGNF.js";
+} from "./_chunks/chunk-7Q2ZAXOD.js";
 import "./_chunks/chunk-OPWXX2U5.js";
 
 // src/internal/provenance.ts
@@ -15,6 +15,7 @@ var SIGNATURE = { name: "ECDSA", hash: "SHA-256" };
 var HISTORY = "revise/history/1";
 var CHECKPOINT = "revise/checkpoint/1";
 var _count = /* @__PURE__ */ Symbol.for("HistoryChain._count");
+var _time = /* @__PURE__ */ Symbol.for("HistoryChain._time");
 var _pending = /* @__PURE__ */ Symbol.for("HistoryChain._pending");
 var _last = /* @__PURE__ */ Symbol.for("HistoryChain._last");
 var _advance = /* @__PURE__ */ Symbol.for("HistoryChain._advance");
@@ -100,6 +101,7 @@ var HistoryChain = class {
     }
     this.document = document;
     this[_count] = from ? from.count : 0;
+    this[_time] = from ? from.time : 0;
     this[_pending] = [];
     this[_last] = from ? Promise.resolve(from.hash.slice()) : sha256([utf8.encode(HISTORY), text(document)]);
   }
@@ -126,9 +128,13 @@ var HistoryChain = class {
   /**
    * Signs the history as it stands, at the given time by the server's
    * clock. Messages added while this runs belong to the next checkpoint.
+   *
+   * The times of a history never go back. If the clock has, the checkpoint
+   * has the time of the one before it, until the clock catches up.
    */
   async checkpoint(time, keys) {
     const { document, count } = this;
+    time = this[_time] = Math.max(time, this[_time]);
     const hash = await this[_advance]();
     const unsigned = { document, count, time, hash };
     const [key, signature] = await Promise.all([
@@ -161,6 +167,7 @@ var HistoryChain = class {
     } else if (!await verifySignature(checkpoint)) {
       throw new Error(`Bad signature at ${checkpoint.count}`);
     }
+    this[_time] = Math.max(this[_time], checkpoint.time);
   }
   /** Hashes what has been added since the last call. */
   [_advance]() {
