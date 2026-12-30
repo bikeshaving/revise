@@ -1,4 +1,7 @@
 {
+	"build": {
+		"plugins": [{"module": "./plugins/repository-source.js"}]
+	},
 	"directories": {
 		"static": {
 			"module": "@b9g/filesystem/node-fs",

@@ -3,6 +3,7 @@ import {suite} from "uvu";
 import * as Assert from "uvu/assert";
 
 import {Edit} from "../src/edit";
+import {factor, synthesize} from "../src/internal/parts";
 
 const test = suite("Edit properties");
 
@@ -63,10 +64,13 @@ function arbitraryConcurrentEdits(): fc.Arbitrary<{
 	editA: Edit;
 	editB: Edit;
 }> {
-	return fc.string({minLength: 0, maxLength: 20}).chain((base) =>
-		fc
-			.tuple(arbitraryEdit(base), arbitraryEdit(base))
-			.map(([editA, editB]) => ({base, editA, editB})));
+	return fc
+		.string({minLength: 0, maxLength: 20})
+		.chain((base) =>
+			fc
+				.tuple(arbitraryEdit(base), arbitraryEdit(base))
+				.map(([editA, editB]) => ({base, editA, editB})),
+		);
 }
 
 test("transform convergence (TP1)", () => {
@@ -481,6 +485,19 @@ test("normalize + diff: diff always produces normalized output", () => {
 });
 
 // --- operations / builder roundtrip ---
+
+test("factor and synthesize: synthesizing what factor gives back is the same edit", () => {
+	fc.assert(
+		fc.property(
+			fc.string({maxLength: 20}).chain((base) => arbitraryEdit(base)),
+			(edit) => {
+				Assert.equal(synthesize(...factor(edit)), edit.parts);
+				const normalized = edit.normalize();
+				Assert.equal(synthesize(...factor(normalized)), normalized.parts);
+			},
+		),
+	);
+});
 
 test("operations: rebuild from operations matches apply", () => {
 	fc.assert(fc.property(

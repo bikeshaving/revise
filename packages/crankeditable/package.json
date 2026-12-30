@@ -1,6 +1,6 @@
 {
   "name": "@b9g/crankeditable",
-  "version": "0.1.2",
+  "version": "0.2.0-beta.2",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -31,12 +31,12 @@
   },
   "peerDependencies": {
     "@b9g/crank": ">=0.7.0",
-    "@b9g/revise": ">=0.1.0"
+    "@b9g/revise": ">=0.2.0-beta.1"
   },
   "devDependencies": {
     "@b9g/crank": "^0.7.8",
-    "@b9g/revise": "^0.1.6",
-    "@b9g/libuild": "^0.2.25",
+    "@b9g/revise": "^0.2.0-beta.1",
+    "@b9g/libuild": "^0.2.38",
     "typescript": "^5.9.3"
   },
   "publishConfig": {

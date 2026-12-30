@@ -58,9 +58,8 @@ function rewriteExports(exports) {
 const input = [
 	"src/edit.ts",
 	"src/contentarea.ts",
-	"src/keyer.ts",
-	"src/history.ts",
 	"src/state.ts",
+	"src/format.ts",
 ];
 
 const ts = typescript2({clean: true, tsconfigOverride: {exclude: ["test"]}});

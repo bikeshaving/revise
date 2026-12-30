@@ -801,6 +801,113 @@ test("diff does not split a surrogate pair with a hint inside a run", () => {
 	Assert.equal(Edit.diff("😀😀", "😀😀😀", 3).parts, [2, "", "😀", 4]);
 });
 
+// Without a hint, a diff is the smallest edit by lines and then by words.
+
+const changes = (edit: Edit) =>
+	edit
+		.operations()
+		.filter((op) => op.type !== "retain")
+		.map((op) => (op.type === "delete" ? "-" : "+") + (op as any).value);
+
+test("diff leaves alone what stayed the same between two changes", () => {
+	const before = "import a\n\nfunction one() {\n  return 1;\n}\n\nexport one;\n";
+	const after = "import b\n\nfunction one() {\n  return 1;\n}\n\nexport two;\n";
+	const edit = Edit.diff(before, after);
+	Assert.is(edit.apply(before), after);
+	Assert.equal(changes(edit), ["-a", "+b", "-one", "+two"]);
+});
+
+test("diff changes whole words, not the letters they share", () => {
+	Assert.equal(changes(Edit.diff("The committee met", "A manager met")), [
+		"-The",
+		"+A",
+		"-committee",
+		"+manager",
+	]);
+	// A word which changed in part changes in part.
+	Assert.equal(changes(Edit.diff("a cat, a dog", "a cart, a dig")), [
+		"+r",
+		"-o",
+		"+i",
+	]);
+});
+
+test("diff takes each character as a word where there are no spaces", () => {
+	Assert.equal(changes(Edit.diff("今日は雨です。寒い。", "昨日は雪です。寒い。")), [
+		"-今",
+		"+昨",
+		"-雨",
+		"+雪",
+	]);
+});
+
+test("diff finds lines inserted and deleted in different places", () => {
+	const before = "a\nb\nc\nd\ne\n";
+	Assert.equal(changes(Edit.diff(before, "a\nx\nb\nc\ne\n")), ["+x\n", "-d\n"]);
+	Assert.equal(changes(Edit.diff("\na b", "x\na c")), ["+x", "-b", "+c"]);
+});
+
+test("diff indents every line without replacing any", () => {
+	// Indented lines can equal what used to be other lines.
+	const before = "{\n\tif {\n\t\tx\n\t}\n\tif {\n\t\ty\n\t}\n}\n".repeat(200);
+	const after = before.replace(/^/gm, "\t").slice(0, -1);
+	const edit = Edit.diff(before, after);
+	Assert.is(edit.apply(before), after);
+	Assert.is(edit.deleted, "");
+	Assert.is(edit.inserted, "\t".repeat(1600));
+});
+
+test("diff with a hint replaces a single range", () => {
+	// Pasted over a selection, all of the text is new.
+	Assert.equal(Edit.diff("a cat, a dog", "one cat, one dog", 0).parts, [
+		0,
+		"a cat, a",
+		"one cat, one",
+		12,
+	]);
+	Assert.equal(Edit.diff("aaaa", "aaaaa", 2).parts, [2, "", "a", 4]);
+});
+
+test("diff: random texts", () => {
+	let seed = 1;
+	const random = (n: number) =>
+		(seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % 65521 % n;
+	const tokens = [
+		"a",
+		"cat",
+		" ",
+		"\n",
+		"\t",
+		"😀",
+		"😁",
+		"🨀",
+		"日",
+		"\ud83d",
+		".",
+	];
+	const text = (n: number) =>
+		Array.from({length: random(n)}, () => tokens[random(tokens.length)])
+			.join("");
+	for (let i = 0; i < 5000; i++) {
+		// A few are long enough to be done in parts.
+		const size = i % 500 ? 30 : 4000;
+		const before = text(size);
+		const at = random(before.length + 1);
+		const after = i % 3
+			? before.slice(0, at) + text(5) + before.slice(at + random(9)) + text(3)
+			: text(size);
+		const edit = Edit.diff(before, after);
+		const single = Edit.diff(before, after, 0);
+		Assert.is(edit.apply(before), after);
+		Assert.is(single.apply(before), after);
+		Assert.is(edit.invert().apply(after), before);
+		Assert.ok(
+			edit.inserted.length + edit.deleted.length <=
+				single.inserted.length + single.deleted.length,
+		);
+	}
+});
+
 test("normalize does not split a surrogate pair", () => {
 	Assert.equal(new Edit([0, "😀", "😁", 2]).normalize().parts, [0, "😀", "😁", 2]);
 	Assert.equal(new Edit([0, "a😀b", "a😁b", 4]).normalize().parts, [

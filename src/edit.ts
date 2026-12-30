@@ -1,7 +1,14 @@
-import * as S from "./_subseq.js";
-import type {Subseq} from "./_subseq.js";
+import {matchText} from "./internal/diff.js";
+import {
+	consolidate,
+	detach,
+	erase,
+	factor,
+	synthesize,
+} from "./internal/parts.js";
+import * as S from "./internal/subseq.js";
 
-export * as Subseq from "./_subseq.js";
+export * as Subseq from "./internal/subseq.js";
 
 // For now, keep the flexible type but add helper functions for type-safe access
 type EditParts = Array<string | number>;
@@ -97,8 +104,8 @@ export class Edit {
 		let index = 0;
 		let inserted = "";
 		let deleted = "";
-		const insertSeq: Subseq = [];
-		const deleteSeq: Subseq = [];
+		const insertSeq: S.Subseq = [];
+		const deleteSeq: S.Subseq = [];
 
 		return {
 			retain(length: number) {
@@ -162,7 +169,9 @@ export class Edit {
 					S.pushSegment(deleteSeq, value.length - index, false);
 				}
 
-				return synthesize(insertSeq, inserted, deleteSeq, deleted);
+				return new Edit(
+					synthesize(insertSeq, detach(inserted), deleteSeq, detach(deleted)),
+				);
 			},
 		};
 	}
@@ -171,35 +180,64 @@ export class Edit {
 	 * Given two strings, this method finds an edit which can be applied to the
 	 * first string to result in the second.
 	 *
-	 * @param startHint - An optional hint can be provided to disambiguate edits
-	 * which cannot be inferred by comparing the text alone. For example,
-	 * inserting "a" into the string "aaaa" to make it "aaaaa" could be an
-	 * insertion at any index in the string. This value should be the smaller of
-	 * the start indices of the selection from before and after the edit.
+	 * Without a hint, it is the smallest edit by lines and then by words, so
+	 * that text which stayed the same between two changes is left alone.
+	 *
+	 * @param startHint - Where the change was made, for one change in one place,
+	 * such as typing or pasting. The edit then replaces a single range, even if
+	 * some of the new text is the same as what it replaced. The hint also
+	 * disambiguates edits which cannot be inferred by comparing the text alone.
+	 * For example, inserting "a" into the string "aaaa" to make it "aaaaa" could
+	 * be an insertion at any index in the string. This value should be the
+	 * smaller of the start indices of the selection from before and after the
+	 * edit.
 	 */
 	static diff(text1: string, text2: string, startHint?: number): Edit {
-		let prefix = commonPrefixLength(text1, text2);
-		let suffix = commonSuffixLength(text1, text2);
-
-		// prefix and suffix overlap when edits are in runs of the same character.
-		if (prefix + suffix > Math.min(text1.length, text2.length)) {
-			if (startHint != null && startHint >= 0) {
-				prefix = Math.min(prefix, startHint);
-				if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
-					prefix--;
-				}
-			}
-
-			// Recalculate suffix for the sliced strings
-			suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
-		}
-
-		return Edit.builder(text1)
+		const [prefix, suffix] = commonLengths(text1, text2, startHint);
+		const end1 = text1.length - suffix;
+		const end2 = text2.length - suffix;
+		const single = Edit.builder(text1)
 			.retain(prefix)
-			.insert(text2.slice(prefix, text2.length - suffix))
-			.delete(text1.length - prefix - suffix)
+			.insert(text2.slice(prefix, end2))
+			.delete(end1 - prefix)
 			.retain(suffix)
 			.build();
+		if (startHint !== undefined || prefix === end1 || prefix === end2) {
+			return single;
+		}
+
+		// Only the lines which hold the changes need comparing.
+		const start = prefix && text1.lastIndexOf("\n", prefix - 1) + 1;
+		const newline = text1.indexOf("\n", end1);
+		const rest = newline === -1 ? 0 : text1.length - newline - 1;
+		const lines1 = text1.slice(start, text1.length - rest);
+		const lines2 = text2.slice(start, text2.length - rest);
+		const builder = Edit.builder(text1).retain(start);
+		let changed = 0;
+		let index1 = 0;
+		let index2 = 0;
+		for (const [start1, start2, length] of [
+			...matchText(lines1, lines2),
+			[lines1.length, lines2.length, 0],
+		]) {
+			// A word can have changed in part.
+			const deleted = lines1.slice(index1, start1);
+			const inserted = lines2.slice(index2, start2);
+			const [prefix, suffix] = commonLengths(deleted, inserted);
+			builder
+				.retain(prefix)
+				.insert(inserted.slice(prefix, inserted.length - suffix))
+				.delete(deleted.length - prefix - suffix)
+				.retain(suffix + length);
+			changed += deleted.length + inserted.length - 2 * (prefix + suffix);
+			index1 = start1 + length;
+			index2 = start2 + length;
+		}
+
+		// Matching the most words can keep fewer characters than one replacement.
+		return changed < end1 + end2 - 2 * prefix
+			? builder.retain(rest).build()
+			: single;
 	}
 
 	/**
@@ -322,7 +360,9 @@ export class Edit {
 		const inserted = consolidate(insertSeqA, insertedA, insertSeqB, insertedB);
 		const deleteSeq = S.shrink(S.union(deleteSeqA, deleteSeqB), insertSeq);
 		const deleted = consolidate(deleteSeqA, deletedA, deleteSeqB, deletedB);
-		return synthesize(insertSeq, inserted, deleteSeq, deleted).normalize();
+		return new Edit(
+			synthesize(insertSeq, inserted, deleteSeq, deleted),
+		).normalize();
 	}
 
 	invert(): Edit {
@@ -330,7 +370,7 @@ export class Edit {
 			factor(this);
 		const deleteSeq = S.expand(factoredDeleteSeq, factoredInsertSeq);
 		const insertSeq = S.shrink(factoredInsertSeq, deleteSeq);
-		return synthesize(deleteSeq, deleted, insertSeq, inserted);
+		return new Edit(synthesize(deleteSeq, deleted, insertSeq, inserted));
 	}
 
 	/**
@@ -348,6 +388,10 @@ export class Edit {
 	 *
 	 * Insertions are never dropped: text inserted inside a range which the
 	 * other edit deletes survives, and the deletion is split around it.
+	 *
+	 * This is correct for two parties, such as a client and a server which
+	 * orders every edit. It is not enough for three or more peers which
+	 * exchange edits directly; use EditableState for that.
 	 */
 	transform(that: Edit): [Edit, Edit] {
 		const [insertSeqL, insertedL, deleteSeqL, deletedL] = factor(this);
@@ -380,10 +424,12 @@ export class Edit {
 		const deleteOnlyR1 = S.shrink(deleteOnlyR, deleteSeqL1);
 		const deleteSeqR2 = S.shrink(deleteOnlyR1, insertSeqR3);
 
-		const resultL =
-			synthesize(insertSeqL3, insertedL, deleteSeqL2, deletedL1).normalize();
-		const resultR =
-			synthesize(insertSeqR3, insertedR, deleteSeqR2, deletedR1).normalize();
+		const resultL = new Edit(
+			synthesize(insertSeqL3, insertedL, deleteSeqL2, deletedL1),
+		).normalize();
+		const resultR = new Edit(
+			synthesize(insertSeqR3, insertedR, deleteSeqR2, deletedR1),
+		).normalize();
 		return [resultL, resultR];
 	}
 
@@ -456,7 +502,9 @@ export class Edit {
 			inserted += insertion;
 		}
 
-		const result = synthesize(insertSeq, inserted, deleteSeq, deleted);
+		const result = new Edit(
+			synthesize(insertSeq, inserted, deleteSeq, deleted),
+		);
 
 		if (result.parts.length <= 1) {
 			return result;
@@ -545,91 +593,6 @@ export class Edit {
 	}
 }
 
-function synthesize(
-	insertSeq: Subseq,
-	inserted: string,
-	deleteSeq: Subseq,
-	deleted: string,
-): Edit {
-	if (S.measure(insertSeq).includedLength !== inserted.length) {
-		throw new Error("insertSeq and inserted string do not match in length");
-	} else if (S.measure(deleteSeq).includedLength !== deleted.length) {
-		throw new Error("deleteSeq and deleted string do not match in length");
-	}
-
-	const parts: Array<string | number> = [];
-	let insertIndex = 0;
-	let deleteIndex = 0;
-	let position = 0; // Position in original text
-
-	// Track pending operations to merge adjacent ones
-	let pendingPos = -1;
-	let pendingDeleted = "";
-	let pendingInserted = "";
-
-	function flushPending(): void {
-		if (pendingPos >= 0 && (pendingDeleted || pendingInserted)) {
-			parts.push(pendingPos, pendingDeleted, pendingInserted);
-			pendingPos = -1;
-			pendingDeleted = "";
-			pendingInserted = "";
-		}
-	}
-
-	// Expand deleteSeq to align with insertSeq
-	const expandedDeleteSeq = S.expand(deleteSeq, insertSeq);
-
-	// Align both sequences
-	for (const [length, deleting, inserting] of S.align(
-		expandedDeleteSeq,
-		insertSeq,
-	)) {
-		if (deleting || inserting) {
-			// We have an operation at this position
-			const deletedText = deleting
-				? deleted.slice(deleteIndex, deleteIndex + length)
-				: "";
-			const insertedText = inserting
-				? inserted.slice(insertIndex, insertIndex + length)
-				: "";
-
-			// Check if we can merge with pending operation
-			if (pendingPos >= 0 && position === pendingPos + pendingDeleted.length) {
-				// Adjacent operation - merge it
-				pendingDeleted += deletedText;
-				pendingInserted += insertedText;
-			} else {
-				// New operation position - flush pending and start new
-				flushPending();
-				pendingPos = position;
-				pendingDeleted = deletedText;
-				pendingInserted = insertedText;
-			}
-
-			if (deleting) {
-				deleteIndex += length;
-			}
-			if (inserting) {
-				insertIndex += length;
-			}
-		}
-
-		// Update position - only advance for non-inserted segments
-		if (!inserting || deleting) {
-			position += length;
-		}
-	}
-
-	// Flush any remaining pending operation
-	flushPending();
-
-	// Always add final position
-	const totalLength = S.measure(deleteSeq).length;
-	parts.push(totalLength);
-
-	return new Edit(parts);
-}
-
 /** @returns The length of the common prefix between two strings. */
 function isHighSurrogate(code: number): boolean {
 	return code >= 0xd800 && code <= 0xdbff;
@@ -637,6 +600,34 @@ function isHighSurrogate(code: number): boolean {
 
 function isLowSurrogate(code: number): boolean {
 	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * How much two strings have in common at the start and at the end, without
+ * the two overlapping.
+ */
+function commonLengths(
+	text1: string,
+	text2: string,
+	startHint?: number,
+): [prefix: number, suffix: number] {
+	let prefix = commonPrefixLength(text1, text2);
+	let suffix = commonSuffixLength(text1, text2);
+
+	// prefix and suffix overlap when edits are in runs of the same character.
+	if (prefix + suffix > Math.min(text1.length, text2.length)) {
+		if (startHint != null && startHint >= 0) {
+			prefix = Math.min(prefix, startHint);
+			if (prefix > 0 && isHighSurrogate(text1.charCodeAt(prefix - 1))) {
+				prefix--;
+			}
+		}
+
+		// Recalculate suffix for the sliced strings
+		suffix = commonSuffixLength(text1.slice(prefix), text2.slice(prefix));
+	}
+
+	return [prefix, suffix];
 }
 
 /**
@@ -692,97 +683,6 @@ function commonSuffixLength(text1: string, text2: string): number {
 	}
 
 	return mid;
-}
-
-function factor(edit: Edit): [Subseq, string, Subseq, string] {
-	const insertSeq: number[] = [];
-	const deleteSeq: number[] = [];
-	let inserted = "";
-	let deleted = "";
-	const operations = edit.operations();
-
-	for (let i = 0; i < operations.length; i++) {
-		const op = operations[i];
-		switch (op.type) {
-			case "retain": {
-				const length = op.end - op.start;
-				S.pushSegment(insertSeq, length, false);
-				S.pushSegment(deleteSeq, length, false);
-				break;
-			}
-			case "delete": {
-				const length = op.end - op.start;
-				S.pushSegment(insertSeq, length, false);
-				S.pushSegment(deleteSeq, length, true);
-				deleted += op.value;
-				break;
-			}
-			case "insert":
-				S.pushSegment(insertSeq, op.value.length, true);
-				inserted += op.value;
-				break;
-		}
-	}
-
-	return [insertSeq, inserted, deleteSeq, deleted];
-}
-
-/**
- * Given two subseqs and strings which are represented by the included segments
- * of the subseqs, this function combines the two strings so that they overlap
- * according to the positions of the included segments of subseqs.
- *
- * The subseqs must have the same length, and the included segments of these
- * subseqs may not overlap.
- */
-function consolidate(
-	subseq1: Subseq,
-	text1: string,
-	subseq2: Subseq,
-	text2: string,
-): string {
-	let i1 = 0;
-	let i2 = 0;
-	let result = "";
-	for (const [length, included1, included2] of S.align(subseq1, subseq2)) {
-		if (included1 && included2) {
-			throw new Error("Overlapping subseqs");
-		} else if (included1) {
-			result += text1.slice(i1, i1 + length);
-			i1 += length;
-		} else if (included2) {
-			result += text2.slice(i2, i2 + length);
-			i2 += length;
-		}
-	}
-
-	return result;
-}
-
-/**
- * Given two subseqs as well a string which is represented by the included
- * segments of the first subseq, this function returns the result of removing
- * the included segments of the second subseq from the first subseq.
- *
- * The subseqs must have the same length, and the included segments of the second
- * subseq must overlap with the first subseq’s included segments.
- */
-function erase(subseq1: Subseq, str: string, subseq2: Subseq): string {
-	let i = 0;
-	let result = "";
-	for (const [length, included1, included2] of S.align(subseq1, subseq2)) {
-		if (included1) {
-			if (!included2) {
-				result += str.slice(i, i + length);
-			}
-
-			i += length;
-		} else if (included2) {
-			throw new Error("Non-overlapping subseqs");
-		}
-	}
-
-	return result;
 }
 
 function validateEditParts(parts: Array<string | number>): void {

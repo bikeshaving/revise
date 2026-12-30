@@ -35,6 +35,29 @@ test.describe("Todo demo", () => {
 		expect(lines[1]).toBe("- [ ] ");
 	});
 
+	test("Enter which confirms a composition does not add a todo", async ({
+		page,
+	}) => {
+		const area = page.locator("content-area");
+		const before = await areaValue(page);
+		const prevented = await area.evaluate((el: any) => {
+			const len = "- [x] Build content-area".length;
+			el.setSelectionRange(len, len);
+			return !el
+				.querySelector("[contenteditable]")
+				.dispatchEvent(
+					new KeyboardEvent("keydown", {
+						key: "Enter",
+						isComposing: true,
+						bubbles: true,
+						cancelable: true,
+					}),
+				);
+		});
+		expect(prevented).toBe(false);
+		expect(await areaValue(page)).toBe(before);
+	});
+
 	test("Enter on empty todo exits todo mode", async ({page}) => {
 		const area = page.locator("content-area");
 		await area.evaluate((el: any) => {
